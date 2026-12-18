@@ -9,8 +9,11 @@ candleLight / gs_usb adapter ──USB bulk──▶ browser (WebUSB driver) ─
 |---|---|
 | `crates/can_captur_core` | Engine shared by Wasm and native: `gs_host_frame` parsing (20/24-byte, HW timestamp wrap), per-ID metrics, 64-bit `BitStateMatrix` + classification, baseline/action diffing, DBC parse/decode/export. |
 | `crates/can_mcp_server` | MCP server (stdio and Streamable HTTP at `/mcp`), WebSocket frame bridge at `/ws`, `/api/status`, `/api/dbc` download, optional simulated vehicle. |
-| `web/bridge.js` | Forwards the WebUSB driver's raw bulk-IN transfers to the server. |
-| `scripts/` | End-to-end checks (`e2e_sim.py`, `ws_bridge_test.py`). |
+| `web/bridge.js` | `CanLabBridge`: attaches to a started gsusb-web channel (as a driver detector) and streams its frames to the server; shows server events (capture prompts) in the page. |
+| `web/lab.html` | Minimal lab page: connect a real adapter or the driver's simulator, listen-only by default, live capture prompts, `.dbc` download. |
+| `web/sim-vehicle.js` | Simulated car (brake, throttle, steering, blinkers) that injects frames into the driver's `SimUsbDevice`. |
+| `web/gsusb-web/` | **Not committed.** Copy or symlink the gsusb-web driver here (`sdk/web` from gs_usb_user: `gsusb.js`, `simulator.js`). It is GPL-2.0-only; this repo is MIT and only talks to it through its public API. |
+| `scripts/`, `web/test/` | End-to-end checks (`e2e_sim.py`, `ws_bridge_test.py`, `bridge.integration.mjs`). |
 
 ## Run
 
@@ -44,10 +47,35 @@ An assistant embedded in the web UI can use Streamable HTTP instead: `POST http:
 
 Bits use DBC Intel numbering: `bit = byte * 8 + bit_in_byte` (LSB = 0). While a capture runs, connected bridges receive `{"type":"capture","phase":"baseline|action","state":"started|finished",...}` so the UI can show the prompt and a countdown.
 
+## Browser side
+
+```bash
+cp -r /path/to/gs_usb_user/sdk/web web/gsusb-web        # the WebUSB driver
+cargo run --release -p can_mcp_server
+python3 -m http.server 8000 --bind 127.0.0.1 -d web      # open http://localhost:8000/lab.html in Chrome/Edge
+```
+
+In your own app:
+
+```js
+import { GsUsbDevice } from './gsusb-web/gsusb.js';
+import { CanLabBridge } from './bridge.js';
+
+const dev = await GsUsbDevice.request();          // in a click handler
+const ch = dev.channels[0];
+await ch.setBitrate(500000);
+await ch.start({ listenOnly: true });
+const bridge = new CanLabBridge({ bitrate: 500000, mode: 'listen_only', onEvent: (e) => console.log(e) });
+bridge.attach(ch, { device: dev.usb.productName });   // after start(), so it sees ch.hwTs
+await bridge.connect();
+```
+
+The bridge uses the adapter's hardware timestamps when the channel has them, otherwise the browser clock at reception. CAN-FD frames with more than 8 data bytes are counted (`fd_frames_skipped`) but not analysed.
+
 ## Bridge protocol (`/ws`)
 
-1. Text hello (optional, first): `{"type":"hello","hw_timestamp":true,"bitrate":500000,"mode":"listen_only","device":"CANable 2.0"}` → `{"type":"ready"}`.
-2. Binary messages: one or more concatenated `gs_host_frame`s, 24 bytes each with `hw_timestamp`, otherwise 20 (the server timestamps on arrival).
+1. Text hello (optional, first): `{"type":"hello","hw_timestamp":true,"timestamp_source":"adapter","bitrate":500000,"mode":"listen_only","device":"CANable 2.0"}` → `{"type":"ready"}`.
+2. Binary messages: one or more concatenated `gs_host_frame`s: classic 20 bytes / CAN-FD 76 bytes, plus 4 with `hw_timestamp` (without it the server timestamps on arrival).
 
 ## Wasm build
 
@@ -63,6 +91,7 @@ Exposes `CanCore` (`push_gs_usb_frame`, `summary_json`, `heatmap_json`, `open_wi
 cargo test
 cargo run -p can_mcp_server -- --simulate & python3 scripts/e2e_sim.py
 cargo run -p can_mcp_server & python3 scripts/ws_bridge_test.py   # needs `pip install websockets`
+cargo run -p can_mcp_server & (cd web && npm test)                 # real driver + its simulator, Node 22+
 ```
 
 License: MIT

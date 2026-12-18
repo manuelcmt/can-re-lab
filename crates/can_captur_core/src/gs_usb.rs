@@ -8,14 +8,19 @@
 //!  9      1     channel
 //! 10      1     flags        (GS_CAN_FLAG_OVERFLOW = 1)
 //! 11      1     reserved
-//! 12      8     data
-//! 20      4     timestamp_us (only when GS_CAN_MODE_HW_TIMESTAMP is enabled)
+//! 12      8|64  data         (64 when flags has GS_CAN_FLAG_FD)
+//! 20|76   4     timestamp_us (only when GS_CAN_MODE_HW_TIMESTAMP is enabled)
 //! ```
+//!
+//! Classic frames are 20/24 bytes; CAN-FD frames are 76/80 bytes.
 
 use crate::frame::CanFrame;
 
+pub const GS_HOST_FRAME_HDR_SIZE: usize = 12;
 pub const GS_HOST_FRAME_SIZE: usize = 20;
 pub const GS_HOST_FRAME_SIZE_TS: usize = 24;
+pub const GS_CAN_FLAG_FD: u8 = 1 << 1;
+const FD_DLC2LEN: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 20, 24, 32, 48, 64];
 pub const GS_ECHO_ID_RX: u32 = 0xFFFF_FFFF;
 pub const CAN_EFF_FLAG: u32 = 0x8000_0000;
 pub const CAN_RTR_FLAG: u32 = 0x4000_0000;
@@ -29,32 +34,55 @@ pub struct GsHostFrame {
     pub dlc: u8,
     pub channel: u8,
     pub flags: u8,
+    /// First 8 payload bytes (the engine analyses classic-CAN-sized payloads).
     pub data: [u8; 8],
+    /// Real payload length (up to 64 for CAN-FD).
+    pub len: u8,
     pub timestamp_us: Option<u32>,
 }
 
 impl GsHostFrame {
+    /// Parses one frame from the start of `raw`; FD frames are detected from the wire flags.
     pub fn parse(raw: &[u8], hw_timestamp: bool) -> Option<Self> {
-        let need = if hw_timestamp {
-            GS_HOST_FRAME_SIZE_TS
-        } else {
-            GS_HOST_FRAME_SIZE
-        };
+        if raw.len() < GS_HOST_FRAME_HDR_SIZE {
+            return None;
+        }
+        let fd = raw[10] & GS_CAN_FLAG_FD != 0;
+        let need = wire_size(fd, hw_timestamp);
         if raw.len() < need {
             return None;
         }
         let u32_at = |o: usize| u32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]);
+        let can_id = u32_at(4);
+        let dlc = raw[8];
+        let len = if fd {
+            FD_DLC2LEN[dlc.min(15) as usize]
+        } else if can_id & CAN_RTR_FLAG != 0 {
+            0
+        } else {
+            dlc.min(8)
+        };
         let mut data = [0u8; 8];
         data.copy_from_slice(&raw[12..20]);
         Some(Self {
             echo_id: u32_at(0),
-            can_id: u32_at(4),
-            dlc: raw[8],
+            can_id,
+            dlc,
             channel: raw[9],
             flags: raw[10],
             data,
-            timestamp_us: hw_timestamp.then(|| u32_at(20)),
+            len,
+            timestamp_us: hw_timestamp.then(|| u32_at(need - 4)),
         })
+    }
+
+    pub fn is_fd(&self) -> bool {
+        self.flags & GS_CAN_FLAG_FD != 0
+    }
+
+    /// Bytes this frame occupies on the wire.
+    pub fn wire_size(&self) -> usize {
+        wire_size(self.is_fd(), self.timestamp_us.is_some())
     }
 
     pub fn is_rx(&self) -> bool {
@@ -80,11 +108,9 @@ impl GsHostFrame {
         } else {
             self.can_id & 0x7FF
         };
-        let dlc = self.dlc.min(8) as usize;
+        let dlc = self.len.min(8) as usize;
         let mut payload = [0u8; 8];
-        if !self.is_rtr() {
-            payload[..dlc].copy_from_slice(&self.data[..dlc]);
-        }
+        payload[..dlc].copy_from_slice(&self.data[..dlc]);
         CanFrame {
             timestamp_us,
             id,
@@ -120,9 +146,14 @@ impl GsHostFrame {
             channel: 0,
             flags: 0,
             data: f.payload,
+            len: f.dlc,
             timestamp_us: hw_timestamp.then_some(f.timestamp_us as u32),
         }
     }
+}
+
+pub fn wire_size(fd: bool, hw_timestamp: bool) -> usize {
+    GS_HOST_FRAME_HDR_SIZE + if fd { 64 } else { 8 } + if hw_timestamp { 4 } else { 0 }
 }
 
 /// Extends the adapter's 32-bit microsecond counter (wraps every ~71.6 min) to 64 bits.
@@ -157,6 +188,21 @@ mod tests {
         assert!(g.is_rx());
         assert_eq!(g.timestamp_us, Some(123_456));
         assert_eq!(g.to_can_frame(123_456), f);
+    }
+
+    #[test]
+    fn parses_fd_layout() {
+        let mut raw = vec![0u8; 80];
+        raw[0..4].copy_from_slice(&GS_ECHO_ID_RX.to_le_bytes());
+        raw[4..8].copy_from_slice(&0x123u32.to_le_bytes());
+        raw[8] = 9; // 12 bytes
+        raw[10] = GS_CAN_FLAG_FD;
+        raw[12] = 0xAB;
+        raw[76..80].copy_from_slice(&777u32.to_le_bytes());
+        let g = GsHostFrame::parse(&raw, true).unwrap();
+        assert!(g.is_fd());
+        assert_eq!((g.len, g.wire_size(), g.timestamp_us), (12, 80, Some(777)));
+        assert!(GsHostFrame::parse(&raw[..79], true).is_none());
     }
 
     #[test]

@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::bits::{BitClass, BitStateMatrix};
 use crate::dbc::{DbcDatabase, DecodedSignal};
 use crate::frame::{format_can_id, hex_bytes, id_key, key_parts, CanFrame};
-use crate::gs_usb::{GsHostFrame, TimestampExtender, GS_HOST_FRAME_SIZE, GS_HOST_FRAME_SIZE_TS};
+use crate::gs_usb::{GsHostFrame, TimestampExtender};
 
 pub const HISTORY_LEN: usize = 32;
 const DT_EMA_ALPHA: f64 = 0.1;
@@ -88,6 +88,8 @@ pub struct BusSummary {
     pub bitrate: Option<u32>,
     pub error_frames: u64,
     pub overflows: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub fd_frames_skipped: u64,
     pub baseline_captured: bool,
     pub dbc_signals: usize,
     pub ids: Vec<IdMetrics>,
@@ -300,6 +302,7 @@ pub struct Engine {
     last_ts: u64,
     error_frames: u64,
     overflows: u64,
+    fd_skipped: u64,
     ts_ext: TimestampExtender,
     windows: HashMap<WindowId, Window>,
     next_window: WindowId,
@@ -355,17 +358,18 @@ impl Engine {
         };
     }
 
-    /// Ingests one `gs_host_frame`. `host_ts_us` is used when no hardware timestamp is present.
-    /// Returns false when the buffer was not a usable data frame.
-    pub fn push_gs_usb_frame(&mut self, raw: &[u8], hw_timestamp: bool, host_ts_us: u64) -> bool {
-        let Some(g) = GsHostFrame::parse(raw, hw_timestamp) else {
-            return false;
-        };
+    /// Ingests one parsed `gs_host_frame`. `host_ts_us` is used when no hardware timestamp is present.
+    /// Returns false when it was not a usable data frame (error frame, or CAN-FD payload > 8 bytes).
+    pub fn push_gs_host_frame(&mut self, g: &GsHostFrame, host_ts_us: u64) -> bool {
         if g.is_overflow() {
             self.overflows += 1;
         }
         if g.is_error() {
             self.error_frames += 1;
+            return false;
+        }
+        if g.len > 8 {
+            self.fd_skipped += 1;
             return false;
         }
         let ts = match g.timestamp_us {
@@ -376,16 +380,23 @@ impl Engine {
         true
     }
 
-    /// Ingests a USB bulk-IN buffer containing one or more consecutive `gs_host_frame`s.
-    pub fn push_gs_usb_buffer(&mut self, raw: &[u8], hw_timestamp: bool, host_ts_us: u64) -> usize {
-        let size = if hw_timestamp {
-            GS_HOST_FRAME_SIZE_TS
-        } else {
-            GS_HOST_FRAME_SIZE
-        };
-        raw.chunks_exact(size)
-            .filter(|c| self.push_gs_usb_frame(c, hw_timestamp, host_ts_us))
-            .count()
+    /// Ingests a buffer of one or more consecutive `gs_host_frame`s (classic 20/24 bytes or
+    /// CAN-FD 76/80 bytes each). Returns `(frames accepted, bytes consumed)`; trailing bytes that
+    /// do not form a whole frame are left unconsumed.
+    pub fn push_gs_usb_buffer(
+        &mut self,
+        raw: &[u8],
+        hw_timestamp: bool,
+        host_ts_us: u64,
+    ) -> (usize, usize) {
+        let (mut accepted, mut off) = (0, 0);
+        while let Some(g) = GsHostFrame::parse(&raw[off..], hw_timestamp) {
+            off += g.wire_size();
+            if self.push_gs_host_frame(&g, host_ts_us) {
+                accepted += 1;
+            }
+        }
+        (accepted, off)
     }
 
     pub fn push_frame(&mut self, f: CanFrame) {
@@ -471,6 +482,7 @@ impl Engine {
             bitrate: self.bitrate,
             error_frames: self.error_frames,
             overflows: self.overflows,
+            fd_frames_skipped: self.fd_skipped,
             baseline_captured: self.baseline.is_some(),
             dbc_signals: self.dbc.signal_count(),
             ids,
@@ -806,6 +818,10 @@ fn frame_bits(dlc: u8, ext: bool) -> f64 {
     (base + 8.0 * dlc as f64) * 1.1
 }
 
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
 fn round(v: f64, digits: i32) -> f64 {
     let p = 10f64.powi(digits);
     (v * p).round() / p
@@ -901,7 +917,7 @@ mod tests {
             let f = frame(i * 10, 0x7E8, [i as u8, 0, 0, 0, 0, 0, 0, 0]);
             buf.extend(GsHostFrame::from_can_frame(&f, true).encode());
         }
-        assert_eq!(e.push_gs_usb_buffer(&buf, true, 0), 100);
+        assert_eq!(e.push_gs_usb_buffer(&buf, true, 0), (100, 2400));
         let s = e.summary(50, false);
         assert_eq!(s.total_frames, 100);
         assert_eq!(s.ids[0].id, "0x7E8");

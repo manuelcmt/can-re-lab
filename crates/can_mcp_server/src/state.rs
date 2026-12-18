@@ -14,6 +14,9 @@ pub struct SourceInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
     pub hw_timestamp: bool,
+    /// "adapter" (hardware timestamps) or "browser" (bridge clock).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timestamp_source: Option<String>,
 }
 
 pub struct AppState {

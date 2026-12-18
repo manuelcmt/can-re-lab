@@ -36,6 +36,7 @@ impl CanCore {
     pub fn push_gs_usb_frame(&mut self, raw_bytes: &[u8], host_ts_us: f64) -> usize {
         self.engine
             .push_gs_usb_buffer(raw_bytes, self.hw_timestamp, host_ts_us as u64)
+            .0
     }
 
     pub fn summary_json(&self, limit: usize) -> String {

@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CAN Lab</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light dark; font: 14px/1.4 system-ui, sans-serif; }
+  body { margin: 16px; max-width: 960px; }
+  fieldset { margin-bottom: 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input[type=number] { width: 7em; }
+  #prompt { display: none; padding: 14px; margin-bottom: 12px; border-radius: 6px; font-size: 18px; font-weight: 600; }
+  #prompt.baseline { display: block; background: #2563eb22; border: 2px solid #2563eb; }
+  #prompt.action { display: block; background: #16a34a22; border: 2px solid #16a34a; }
+  #stats { font: 12px ui-monospace, monospace; }
+  #log { font: 12px/1.3 ui-monospace, monospace; height: 40vh; overflow: auto; border: 1px solid #8884; padding: 6px; white-space: pre; }
+  .ok { color: #16a34a; } .bad { color: #dc2626; }
+</style>
+</head>
+<body>
+<h1>CAN Lab</h1>
+
+<div id="prompt" role="status" aria-live="assertive"></div>
+
+<fieldset>
+  <legend>Adapter</legend>
+  <button id="connect">Connect USB adapter…</button>
+  <button id="simulate">Use simulator</button>
+  <label><select id="bitrate">
+    <option value="125000">125 kbit/s</option><option value="250000">250 kbit/s</option>
+    <option value="500000" selected>500 kbit/s</option><option value="1000000">1 Mbit/s</option>
+  </select></label>
+  <label title="Passive sniffing: no ACKs, no transmissions"><input id="listenOnly" type="checkbox" checked> listen-only</label>
+  <button id="close" disabled>Close</button>
+</fieldset>
+
+<fieldset>
+  <legend>MCP server</legend>
+  <label>Bridge <input id="wsUrl" value="ws://127.0.0.1:8765/ws" size="28"></label>
+  <span id="bridgeStatus" class="bad">disconnected</span>
+  <a id="dbcLink" href="http://127.0.0.1:8765/api/dbc">Download .dbc</a>
+  <span id="stats"></span>
+</fieldset>
+
+<fieldset id="simControls" hidden>
+  <legend>Simulated vehicle</legend>
+  <label><input id="simBrake" type="checkbox"> brake pedal</label>
+  <label>throttle <input id="simThrottle" type="range" min="0" max="100" value="0"></label>
+  <label>steering <input id="simSteering" type="range" min="-450" max="450" value="0"></label>
+  <label><input id="simLeft" type="checkbox"> left blinker</label>
+  <label><input id="simRight" type="checkbox"> right blinker</label>
+</fieldset>
+
+<div id="log" role="log" aria-live="polite"></div>
+
+<script type="module">
+// The WebUSB driver (gsusb-web) is loaded from ./gsusb-web/ (copy or symlink sdk/web there).
+import { Frame, GsUsbDevice } from './gsusb-web/gsusb.js';
+import { SimUsbDevice } from './gsusb-web/simulator.js';
+import { CanLabBridge } from './bridge.js';
+import { simVehicle, startSimVehicle } from './sim-vehicle.js';
+
+const $ = (id) => document.getElementById(id);
+const log = (msg) => { $('log').textContent += `${new Date().toISOString().slice(11, 23)}  ${msg}\n`; $('log').scrollTop = 1e9; };
+let dev, bridge, stopSim, countdown;
+
+function showPrompt(ev) {
+  const el = $('prompt');
+  clearInterval(countdown);
+  if (ev.state !== 'started') {
+    el.className = '';
+    log(`${ev.phase} capture finished: ${ev.frames} frames`);
+    return;
+  }
+  const end = performance.now() + ev.duration_ms;
+  const text = ev.phase === 'baseline'
+    ? 'Recording idle baseline: do not touch any controls'
+    : `Perform now: ${ev.label.replaceAll('_', ' ')}`;
+  el.className = ev.phase;
+  const tick = () => { el.textContent = `${text} (${Math.max(0, (end - performance.now()) / 1000).toFixed(1)} s)`; };
+  tick();
+  countdown = setInterval(tick, 100);
+  log(`${ev.phase} capture started: ${ev.label}`);
+}
+
+function onEvent(ev) {
+  if (ev.type === 'capture') showPrompt(ev);
+  else if (ev.type === 'dbc') log(`DBC ${ev.state}${ev.signal ? `: ${ev.signal} on ${ev.can_id}` : ''}`);
+  else if (ev.type === 'error') log(`bridge error: ${ev.message}`);
+}
+
+async function bringUp(openPromise, sim) {
+  try {
+    dev = await openPromise;
+    const ch = dev.channels[0];
+    const bitrate = Number($('bitrate').value);
+    const listenOnly = $('listenOnly').checked;
+    await ch.setBitrate(bitrate);
+    await ch.start({ listenOnly });
+    log(`opened ${dev.usb.productName ?? 'adapter'} @ ${bitrate} bit/s, ${listenOnly ? 'listen-only' : 'normal'} mode, hw timestamps ${ch.hwTs ? 'on' : 'off'}`);
+    const wsUrl = $('wsUrl').value;
+    $('dbcLink').href = wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '/api/dbc');
+    bridge = new CanLabBridge({
+      url: wsUrl, bitrate, mode: listenOnly ? 'listen_only' : 'normal', onEvent,
+      onStatus: (s) => { $('bridgeStatus').textContent = s; $('bridgeStatus').className = s === 'connected' ? 'ok' : 'bad'; },
+    });
+    bridge.attach(ch, { device: dev.usb.productName });
+    bridge.connect();
+    if (sim) {
+      stopSim = startSimVehicle(sim, Frame);
+      $('simControls').hidden = false;
+    }
+    $('close').disabled = false;
+  } catch (e) {
+    log(`error: ${e.message}`);
+  }
+}
+
+$('connect').onclick = () => {
+  if (!navigator.usb) return log('WebUSB not available: use a Chromium-based browser over https or localhost');
+  bringUp(GsUsbDevice.request());
+};
+$('simulate').onclick = () => { const sim = new SimUsbDevice(); bringUp(GsUsbDevice.open(sim), sim); };
+$('close').onclick = async () => {
+  stopSim?.();
+  bridge?.close();
+  await dev?.close();
+  $('simControls').hidden = true;
+  $('close').disabled = true;
+  log('closed');
+};
+
+$('simBrake').onchange = (e) => { simVehicle.brake = e.target.checked; };
+$('simThrottle').oninput = (e) => { simVehicle.throttle = Number(e.target.value); };
+$('simSteering').oninput = (e) => { simVehicle.steering = Number(e.target.value) / 10; };
+$('simLeft').onchange = (e) => { simVehicle.leftBlinker = e.target.checked; };
+$('simRight').onchange = (e) => { simVehicle.rightBlinker = e.target.checked; };
+
+setInterval(() => {
+  if (bridge) $('stats').textContent = `sent ${bridge.sent} frames, dropped ${bridge.dropped}`;
+}, 500);
+</script>
+</body>
+</html>

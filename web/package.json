@@ -1,0 +1,9 @@
+{
+  "name": "can-lab-web",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test test/*.mjs"
+  }
+}

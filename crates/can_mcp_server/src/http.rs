@@ -120,8 +120,10 @@ async fn ws_upgrade(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) ->
 }
 
 /// Bridge protocol:
-/// - text `{"type":"hello","hw_timestamp":bool,"bitrate":u32,"mode":"listen_only","device":"..."}` (optional, send first)
-/// - binary: one or more concatenated `gs_host_frame`s (20 bytes, or 24 with hw_timestamp)
+/// - text `{"type":"hello","hw_timestamp":bool,"timestamp_source":"adapter|browser","bitrate":u32,"mode":"listen_only","device":"..."}`
+///   (optional, send first)
+/// - binary: one or more concatenated `gs_host_frame`s (classic 20/24 bytes, CAN-FD 76/80 bytes;
+///   the larger sizes when hw_timestamp is set)
 /// - server → client text events: `{"type":"capture",...}`, `{"type":"dbc",...}`
 async fn bridge(state: Arc<AppState>, mut socket: WebSocket) {
     state.source().bridge_clients += 1;
@@ -135,11 +137,11 @@ async fn bridge(state: Arc<AppState>, mut socket: WebSocket) {
                 match msg {
                     Message::Binary(buf) => {
                         let ts = state.host_ts_us();
-                        let size = if hw_timestamp { 24 } else { 20 };
-                        if buf.len() % size != 0 {
-                            let _ = socket.send(Message::Text(json!({"type": "error", "message": format!("binary message length {} is not a multiple of {size}; send a hello with the correct hw_timestamp flag", buf.len())}).to_string().into())).await;
+                        let (_, consumed) = state.engine().push_gs_usb_buffer(&buf, hw_timestamp, ts);
+                        if consumed != buf.len() {
+                            let msg = format!("{} trailing bytes of a {}-byte message did not form a whole gs_host_frame; check the hello hw_timestamp flag", buf.len() - consumed, buf.len());
+                            let _ = socket.send(Message::Text(json!({"type": "error", "message": msg}).to_string().into())).await;
                         }
-                        state.engine().push_gs_usb_buffer(&buf, hw_timestamp, ts);
                     }
                     Message::Text(t) => {
                         let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
@@ -154,6 +156,7 @@ async fn bridge(state: Arc<AppState>, mut socket: WebSocket) {
                                 src.hw_timestamp = hw_timestamp;
                                 src.mode = v.get("mode").and_then(Value::as_str).map(str::to_string);
                                 src.device = v.get("device").and_then(Value::as_str).map(str::to_string);
+                                src.timestamp_source = v.get("timestamp_source").and_then(Value::as_str).map(str::to_string);
                             }
                             let _ = socket.send(Message::Text(json!({"type": "ready"}).to_string().into())).await;
                         }
