@@ -14,7 +14,9 @@
 export const simVehicle = { brake: false, throttle: 0, steering: 0, leftBlinker: false, rightBlinker: false, speed: 0, rpm: 800 };
 export const SIM_VIN = '1HGCM82633A004352';
 
-export function startSimVehicle(sim, Frame, { channel = 0, tickMs = 10, bitrate = null, ecu = true } = {}) {
+/** Vehicle model + engine ECU. `emit(frame)` puts a frame on the bus; feed received diagnostic
+ * requests to `handleRequest(frame)`. */
+function createVehicle(Frame, emit, { tickMs = 10, rateOk = () => true, emitError = null } = {}) {
   const counters = {};
   const next = {};
   const xor = (d) => {
@@ -48,7 +50,6 @@ export function startSimVehicle(sim, Frame, { channel = 0, tickMs = 10, bitrate 
       return [(simVehicle.leftBlinker && on ? 1 : 0) | (simVehicle.rightBlinker && on ? 2 : 0), 0, 0, 0, 0, 0, 0, 0];
     }],
   ];
-  const rateOk = () => !bitrate || sim.channels[channel]?.bittiming?.bitrate === bitrate;
   let lastErr = 0;
   const timer = setInterval(() => {
     const now = performance.now();
@@ -57,9 +58,9 @@ export function startSimVehicle(sim, Frame, { channel = 0, tickMs = 10, bitrate 
     simVehicle.speed = Math.max(0, simVehicle.speed + accel);
     if (!rateOk()) {
       // wrong bit rate: the controller only sees bus errors
-      if (now - lastErr > 50) {
+      if (emitError && now - lastErr > 50) {
         lastErr = now;
-        sim.inject(new Frame(0x20000000 | 0x08, [0, 0, 0x08, 0, 0, 0, 0, 0]), channel);
+        emitError();
       }
       return;
     }
@@ -67,20 +68,71 @@ export function startSimVehicle(sim, Frame, { channel = 0, tickMs = 10, bitrate 
       if ((next[id] ?? 0) > now) continue;
       next[id] = now + period;
       counters[id] = ((counters[id] ?? 0) + 1) & 0xff;
-      sim.inject(Frame.standard(id, build(counters[id])), channel);
+      emit(Frame.standard(id, build(counters[id])));
     }
   }, tickMs);
-  if (ecu) attachEcu(sim, Frame, channel);
+  return { stop: () => clearInterval(timer), handleRequest: ecu(Frame, emit) };
+}
+
+export function startSimVehicle(sim, Frame, { channel = 0, tickMs = 10, bitrate = null, ecu = true } = {}) {
+  const v = createVehicle(Frame, (f) => sim.inject(f, channel), {
+    tickMs,
+    rateOk: () => !bitrate || sim.channels[channel]?.bittiming?.bitrate === bitrate,
+    emitError: () => sim.inject(new Frame(0x20000000 | 0x08, [0, 0, 0x08, 0, 0, 0, 0, 0]), channel),
+  });
+  if (ecu) {
+    sim.onTransmit = (f, ch) => {
+      if (ch === channel) v.handleRequest(f);
+    };
+  }
   return () => {
-    clearInterval(timer);
+    v.stop();
     sim.onTransmit = null;
   };
 }
 
-function attachEcu(sim, Frame, channel) {
+/** Drives a REAL started gsusb-web channel (normal mode) as the car: periodic traffic plus the
+ * engine ECU answering OBD2/UDS requests from the other node. Returns { stop, stats }. */
+export function startCarOnChannel(channel, Frame, { tickMs = 10, maxInFlight = 32 } = {}) {
+  const stats = { sent: 0, dropped: 0, errors: 0, requests: 0, lastError: null };
+  let inFlight = 0;
+  const emit = (f) => {
+    if (inFlight >= maxInFlight) {
+      stats.dropped++;
+      return;
+    }
+    inFlight++;
+    channel
+      .send(f)
+      .then(() => stats.sent++)
+      .catch((e) => {
+        stats.errors++;
+        stats.lastError = String(e?.message ?? e);
+      })
+      .finally(() => inFlight--);
+  };
+  const v = createVehicle(Frame, emit, { tickMs });
+  const detector = {
+    matches: (f) => !f.isExtended && !f.isError && (f.id === 0x7df || f.id === 0x7e0),
+    onDetect: (f) => {
+      stats.requests++;
+      v.handleRequest(f);
+    },
+  };
+  channel.addDetector(detector);
+  return {
+    stats,
+    stop: () => {
+      v.stop();
+      channel.removeDetector(detector);
+    },
+  };
+}
+
+function ecu(Frame, emit) {
   let pending = [];
   const pad = (a) => [...a, ...Array(8 - a.length).fill(0xaa)];
-  const send = (bytes) => sim.inject(Frame.standard(0x7e8, pad(bytes)), channel);
+  const send = (bytes) => emit(Frame.standard(0x7e8, pad(bytes)));
   const answer = (p) => {
     if (p.length <= 7) return send([p.length, ...p]);
     send([0x10 | (p.length >> 8), p.length & 0xff, ...p.slice(0, 6)]);
@@ -88,8 +140,8 @@ function attachEcu(sim, Frame, channel) {
     for (let i = 6, sn = 1; i < p.length; i += 7, sn++) pending.push([0x20 | (sn % 16), ...p.slice(i, i + 7)]);
   };
   const vin = [...SIM_VIN].map((c) => c.charCodeAt(0));
-  sim.onTransmit = (f, ch) => {
-    if (ch !== channel || f.isExtended || (f.id !== 0x7df && f.id !== 0x7e0)) return;
+  return (f) => {
+    if (f.isExtended || (f.id !== 0x7df && f.id !== 0x7e0)) return;
     const d = [...f.data];
     if (d[0] >> 4 === 3) {
       pending.forEach((c) => send(c));

@@ -1,0 +1,139 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CAN Lab car simulator</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: light dark; font: 14px/1.4 system-ui, sans-serif; }
+  body { margin: 16px; max-width: 960px; }
+  fieldset { margin-bottom: 12px; display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+  #stats, #log { font: 12px/1.3 ui-monospace, monospace; }
+  #log { height: 30vh; overflow: auto; border: 1px solid #8884; padding: 6px; white-space: pre; }
+  .ok { color: #16a34a; } .bad { color: #dc2626; }
+  output { font: 600 16px ui-monospace, monospace; min-width: 5em; display: inline-block; }
+</style>
+</head>
+<body>
+<h1>Car simulator (bench)</h1>
+<p>Drives a <strong>second</strong> gs_usb adapter as a car: periodic traffic (0x0C9 rpm, 0x1A0 brake, 0x1F5 speed,
+0x204 throttle, 0x2E4 steering, 0x3D1 blinkers) and an engine ECU answering OBD2/UDS at 0x7E0/0x7E8.
+Open <a href="lab.html" target="_blank">lab.html</a> in another tab for the adapter under test (normal mode: on a
+two-node bench the lab adapter must ACK). Both ends need 120&nbsp;&Omega; termination.</p>
+
+<fieldset>
+  <legend>Adapter</legend>
+  <button id="connect">Connect car adapter…</button>
+  <label><select id="bitrate">
+    <option value="125000">125 kbit/s</option><option value="250000">250 kbit/s</option>
+    <option value="500000" selected>500 kbit/s</option><option value="1000000">1 Mbit/s</option>
+  </select></label>
+  <label title="120 ohm on-board termination, if the adapter has it"><input id="termination" type="checkbox" checked> termination</label>
+  <button id="close" disabled>Stop</button>
+  <span id="state"></span>
+</fieldset>
+
+<fieldset id="controls" disabled>
+  <legend>Driver</legend>
+  <label>throttle <input id="throttle" type="range" min="0" max="100" value="0"> <output id="throttleOut">0 %</output></label>
+  <label><input id="brake" type="checkbox"> brake</label>
+  <label>steering <input id="steering" type="range" min="-450" max="450" value="0"> <output id="steeringOut">0°</output></label>
+  <label><input id="left" type="checkbox"> left blinker</label>
+  <label><input id="right" type="checkbox"> right blinker</label>
+  <button id="auto">Auto drive</button>
+  <span>speed <output id="speed">0.0 km/h</output> rpm <output id="rpm">800</output></span>
+</fieldset>
+
+<div id="stats"></div>
+<div id="log"></div>
+
+<script type="module">
+import { GsUsbDevice, Frame } from './gsusb-web/gsusb.js';
+import { simVehicle, startCarOnChannel } from './sim-vehicle.js';
+
+const $ = (id) => document.getElementById(id);
+const log = (m) => { $('log').textContent += `${new Date().toISOString().slice(11, 23)}  ${m}\n`; $('log').scrollTop = 1e9; };
+let dev, ch, car, ui, autoTimer;
+
+$('connect').onclick = async () => {
+  try {
+    dev = await GsUsbDevice.request();
+    ch = dev.channels[0];
+    const bitrate = Number($('bitrate').value);
+    await ch.setBitrate(bitrate);
+    if (typeof ch.setTermination === 'function' && ch.feature & (1 << 11)) {
+      await ch.setTermination($('termination').checked);
+      log(`termination ${$('termination').checked ? 'on' : 'off'}`);
+    } else {
+      log('adapter has no switchable termination: check the jumper');
+    }
+    await ch.start({ listenOnly: false, berrReporting: true });
+    car = startCarOnChannel(ch, Frame);
+    log(`car running on ${dev.usb.productName ?? 'gs_usb'} (${dev.usb.serialNumber ?? ''}) @ ${bitrate} bit/s, normal mode`);
+    $('controls').disabled = false;
+    $('close').disabled = false;
+    $('connect').disabled = true;
+    ui = setInterval(async () => {
+      $('speed').textContent = `${simVehicle.speed.toFixed(1)} km/h`;
+      $('rpm').textContent = Math.round(simVehicle.rpm);
+      const s = car.stats;
+      $('stats').textContent = `sent ${s.sent}  dropped ${s.dropped}  send errors ${s.errors}  OBD2/UDS requests ${s.requests}${s.lastError ? `  last error: ${s.lastError}` : ''}`;
+      try {
+        const st = await ch.getState();
+        $('state').textContent = `${st.name} (rx ${st.rxerr} / tx ${st.txerr})`;
+        $('state').className = st.name === 'ERROR_ACTIVE' ? 'ok' : 'bad';
+      } catch { /* no GET_STATE */ }
+    }, 250);
+  } catch (e) {
+    log(`error: ${e.message ?? e}`);
+  }
+};
+
+$('close').onclick = async () => {
+  clearInterval(ui);
+  clearInterval(autoTimer);
+  car?.stop();
+  await dev?.close().catch(() => {});
+  $('controls').disabled = true;
+  $('close').disabled = true;
+  $('connect').disabled = false;
+  log('stopped');
+};
+
+const bind = (id, key, fmt) => {
+  $(id).oninput = () => {
+    simVehicle[key] = Number($(id).value) * (key === 'steering' ? 0.1 : 1);
+    $(`${id}Out`).textContent = fmt(simVehicle[key]);
+  };
+};
+bind('throttle', 'throttle', (v) => `${v} %`);
+bind('steering', 'steering', (v) => `${v.toFixed(1)}°`);
+$('brake').onchange = () => { simVehicle.brake = $('brake').checked; };
+$('left').onchange = () => { simVehicle.leftBlinker = $('left').checked; };
+$('right').onchange = () => { simVehicle.rightBlinker = $('right').checked; };
+$('auto').onclick = () => {
+  if (autoTimer) {
+    clearInterval(autoTimer);
+    autoTimer = null;
+    simVehicle.throttle = 0;
+    simVehicle.brake = false;
+    $('auto').textContent = 'Auto drive';
+    return;
+  }
+  const profile = [[70, false, 6], [20, false, 4], [95, false, 5], [0, true, 5], [0, false, 3]];
+  let i = 0, left = 0;
+  autoTimer = setInterval(() => {
+    if (left <= 0) {
+      const [t, b, s] = profile[i++ % profile.length];
+      Object.assign(simVehicle, { throttle: t, brake: b });
+      $('throttle').value = t; $('throttleOut').textContent = `${t} %`; $('brake').checked = b;
+      left = s * 10;
+    }
+    left--;
+  }, 100);
+  $('auto').textContent = 'Stop auto drive';
+};
+</script>
+</body>
+</html>

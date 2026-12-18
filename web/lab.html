@@ -57,6 +57,7 @@
   </select></label>
   <label title="Probe bit rates passively before starting"><input id="autoBitrate" type="checkbox"> auto-detect</label>
   <label title="Passive sniffing: no ACKs, no transmissions. Untick only for OBD2/UDS reads on a parked vehicle or a bench node."><input id="listenOnly" type="checkbox" checked> listen-only</label>
+  <label title="120 ohm on-board termination, if the adapter has it (needed on a bench bus)"><input id="termination" type="checkbox"> termination</label>
   <span id="busState"></span>
   <button id="close" disabled>Close</button>
 </fieldset>
@@ -177,6 +178,9 @@ async function bringUp(openPromise, sim) {
       log(`detected ${bitrate} bit/s`);
     }
     await ch.setBitrate(bitrate);
+    if (!sim && typeof ch.setTermination === 'function' && ch.feature & (1 << 11)) {
+      await ch.setTermination($('termination').checked);
+    }
     await ch.start({ listenOnly });
     log(`opened ${dev.usb.productName ?? 'adapter'} @ ${bitrate} bit/s, ${listenOnly ? 'listen-only' : 'normal'} mode, hw timestamps ${ch.hwTs ? 'on' : 'off'}`);
     const wsUrl = $('wsUrl').value;

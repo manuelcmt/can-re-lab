@@ -12,6 +12,7 @@ candleLight / gs_usb adapter ──USB bulk──▶ browser (WebUSB driver) ─
 | `web/bridge.js` | `CanLabBridge`: attaches to a started gsusb-web channel (as a driver detector) and streams its frames to the server; relays server events (capture prompts, reference UI); sends reference samples on the bus clock; executes OBD2/UDS transmit requests (normal mode only); reports controller state. |
 | `web/bus-tools.js` | `detectBitrate(channel)`: passive (listen-only) bit-rate probing. |
 | `web/lab.html` | Lab page: real adapter or the driver's simulator, listen-only by default, optional bit-rate auto-detect, bus state, capture prompts, reference input (sweep slider / hold tags / event button), `.dbc` download. |
+| `web/car-sim.html` | Bench car simulator: drives a second real gs_usb adapter as a car (normal mode, traffic + OBD2/UDS ECU) so the lab page can be tested on a two-adapter bus. |
 | `web/sim-vehicle.js` | Simulated car (speed, rpm, brake, throttle, steering, blinkers) plus an OBD2/UDS engine ECU, injected into the driver's `SimUsbDevice`; only error frames at a wrong bit rate. |
 | `web/gsusb-web/` | **Not committed.** Copy or symlink the gsusb-web driver here (`sdk/web` from gs_usb_user: `gsusb.js`, `simulator.js`). It is GPL-2.0-only; this repo is MIT and only talks to it through its public API. |
 | `scripts/`, `web/test/` | End-to-end checks (`e2e_sim.py`, `e2e_re.py`, `ws_bridge_test.py`, `bridge.integration.mjs`, `re.integration.mjs`). |
