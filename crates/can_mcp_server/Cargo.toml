@@ -1,0 +1,15 @@
+[package]
+name = "can_mcp_server"
+description = "MCP server exposing live CAN bus analysis (fed by a browser WebUSB gs_usb driver) to an LLM assistant."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+can_captur_core = { path = "../can_captur_core" }
+axum = { version = "0.8", features = ["ws"] }
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-std", "io-util", "sync", "time", "signal", "net"] }
+tower-http = { version = "0.6", features = ["cors"] }
