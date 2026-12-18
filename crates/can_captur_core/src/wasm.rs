@@ -4,7 +4,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::dbc::{DbcDatabase, DbcSignal};
 use crate::engine::Engine;
-use crate::frame::parse_can_id;
+use crate::frame::{key_parts, parse_key};
 
 #[wasm_bindgen]
 pub struct CanCore {
@@ -16,8 +16,8 @@ fn json<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_string(v).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"))
 }
 
-fn id(s: &str) -> Result<(u32, bool), JsError> {
-    parse_can_id(s).ok_or_else(|| JsError::new(&format!("invalid CAN id '{s}'")))
+fn key(s: &str) -> Result<u32, JsError> {
+    parse_key(s).ok_or_else(|| JsError::new(&format!("invalid CAN id '{s}'")))
 }
 
 #[wasm_bindgen]
@@ -44,13 +44,11 @@ impl CanCore {
     }
 
     pub fn heatmap_json(&self, can_id: &str, history: usize) -> Result<String, JsError> {
-        let (i, e) = id(can_id)?;
-        Ok(json(&self.engine.heatmap(i, e, history)))
+        Ok(json(&self.engine.heatmap(key(can_id)?, history)))
     }
 
     pub fn set_muted(&mut self, can_id: &str, muted: bool) -> Result<(), JsError> {
-        let (i, e) = id(can_id)?;
-        self.engine.set_muted(i, e, muted);
+        self.engine.set_muted(key(can_id)?, muted);
         Ok(())
     }
 
@@ -95,8 +93,9 @@ impl CanCore {
         factor: f64,
         offset: f64,
     ) -> Result<(), JsError> {
-        let (i, e) = id(can_id)?;
-        let dlc = self.engine.id_state(i, e).map_or(8, |s| s.dlc);
+        let k = key(can_id)?;
+        let (i, e) = key_parts(k);
+        let dlc = self.engine.id_state(k).map_or(8, |s| s.dlc);
         self.engine
             .dbc
             .add_signal(

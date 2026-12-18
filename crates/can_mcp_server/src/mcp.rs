@@ -11,11 +11,16 @@ use crate::tools::{self, ToolOutput};
 
 pub const SUPPORTED_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
+const METHODOLOGY: &str = include_str!("../resources/methodology.md");
+
 const INSTRUCTIONS: &str = "CAN bus reverse-engineering assistant. Frames arrive live from a candleLight/gs_usb adapter via the browser. \
-Live Reverse Engineering Wizard: (1) ask the user to leave the vehicle idle and untouched, call capture_baseline(5); \
+Read the resource canlab://docs/methodology before a reverse-engineering session. \
+Discrete signals (switches, pedals, doors) - Live Reverse Engineering Wizard: (1) ask the user to leave the vehicle idle and untouched, call capture_baseline(5); \
 (2) tell the user exactly which physical action to perform and to keep doing it for the capture window, then call capture_action_diff(action_name); \
 (3) inspect the highest-scoring changed IDs (use get_bit_heatmap if unclear), propose a signal name, bit range, factor/offset and type, and confirm with the user; \
 (4) call register_dbc_signal; repeat for other actions; (5) export_dbc or tell the user to download /api/dbc. \
+Continuous signals (speed, rpm, steering, SoC) need a reference: start_recording (reference=sweep for a slider in the lab page, holds for tagged steady values, or none + obd2_read for an OBD2 reference, then reference_from_obd2), stop_recording, then survey_bus -> correlate_signal -> bitsearch_signal -> fit_signal (register=true) -> verify_signal (PASS/UNCONFIRMED; UNCONFIRMED is a stop). \
+Existing logs: import_trace. Known cars: lookup_vehicle_dbc then check_dbc before trusting a DBC. obd2_read transmits: show its plan first and only send after an explicit yes. \
 Bits are numbered DBC Intel style (bit = byte*8 + bit_in_byte). Keep the adapter in listen-only mode on live vehicles.";
 
 fn ok(id: &Value, result: Value) -> Value {
@@ -51,7 +56,7 @@ pub async fn handle(state: &Arc<AppState>, msg: Value) -> Option<Value> {
                 &id,
                 json!({
                     "protocolVersion": version,
-                    "capabilities": {"tools": {"listChanged": false}},
+                    "capabilities": {"tools": {"listChanged": false}, "resources": {"listChanged": false}},
                     "serverInfo": {"name": "can-lab-mcp", "title": "CAN Lab", "version": env!("CARGO_PKG_VERSION")},
                     "instructions": INSTRUCTIONS,
                 }),
@@ -84,7 +89,28 @@ pub async fn handle(state: &Arc<AppState>, msg: Value) -> Option<Value> {
                 ),
             }
         }
-        "resources/list" => ok(&id, json!({"resources": []})),
+        "resources/list" => ok(
+            &id,
+            json!({"resources": [{
+                "uri": "canlab://docs/methodology",
+                "name": "methodology",
+                "title": "CAN reverse-engineering methodology",
+                "description": "Signal types, safety, references, the survey -> correlate -> bitsearch -> fit -> verify pipeline and conventions (adapted from CSS Electronics, MIT).",
+                "mimeType": "text/markdown"
+            }]}),
+        ),
+        "resources/read" => match params.get("uri").and_then(Value::as_str) {
+            Some("canlab://docs/methodology") => ok(
+                &id,
+                json!({"contents": [{"uri": "canlab://docs/methodology", "mimeType": "text/markdown", "text": METHODOLOGY}]}),
+            ),
+            other => err(
+                &id,
+                -32002,
+                format!("resource not found: {}", other.unwrap_or("")),
+            ),
+        },
+        "resources/templates/list" => ok(&id, json!({"resourceTemplates": []})),
         "prompts/list" => ok(&id, json!({"prompts": []})),
         _ => err(&id, -32601, format!("method not found: {method}")),
     })

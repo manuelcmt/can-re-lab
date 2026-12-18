@@ -7,13 +7,14 @@ candleLight / gs_usb adapter ──USB bulk──▶ browser (WebUSB driver) ─
 
 | Path | What |
 |---|---|
-| `crates/can_captur_core` | Engine shared by Wasm and native: `gs_host_frame` parsing (20/24-byte, HW timestamp wrap), per-ID metrics, 64-bit `BitStateMatrix` + classification, baseline/action diffing, DBC parse/decode/export. |
+| `crates/can_captur_core` | Engine shared by Wasm and native: `gs_host_frame` parsing (classic and CAN-FD, HW timestamp wrap, channels), per-ID metrics, 64-bit `BitStateMatrix` + classification, baseline/action diffing, DBC parse/decode/export. `re/`: recordings with a reference series, survey, correlation, bit search, scale/offset fit, verification, DBC checking, OBD2/ISO-TP. |
 | `crates/can_mcp_server` | MCP server (stdio and Streamable HTTP at `/mcp`), WebSocket frame bridge at `/ws`, `/api/status`, `/api/dbc` download, optional simulated vehicle. |
-| `web/bridge.js` | `CanLabBridge`: attaches to a started gsusb-web channel (as a driver detector) and streams its frames to the server; shows server events (capture prompts) in the page. |
-| `web/lab.html` | Minimal lab page: connect a real adapter or the driver's simulator, listen-only by default, live capture prompts, `.dbc` download. |
-| `web/sim-vehicle.js` | Simulated car (brake, throttle, steering, blinkers) that injects frames into the driver's `SimUsbDevice`. |
+| `web/bridge.js` | `CanLabBridge`: attaches to a started gsusb-web channel (as a driver detector) and streams its frames to the server; relays server events (capture prompts, reference UI); sends reference samples on the bus clock; executes OBD2/UDS transmit requests (normal mode only); reports controller state. |
+| `web/bus-tools.js` | `detectBitrate(channel)`: passive (listen-only) bit-rate probing. |
+| `web/lab.html` | Lab page: real adapter or the driver's simulator, listen-only by default, optional bit-rate auto-detect, bus state, capture prompts, reference input (sweep slider / hold tags / event button), `.dbc` download. |
+| `web/sim-vehicle.js` | Simulated car (speed, rpm, brake, throttle, steering, blinkers) plus an OBD2/UDS engine ECU, injected into the driver's `SimUsbDevice`; only error frames at a wrong bit rate. |
 | `web/gsusb-web/` | **Not committed.** Copy or symlink the gsusb-web driver here (`sdk/web` from gs_usb_user: `gsusb.js`, `simulator.js`). It is GPL-2.0-only; this repo is MIT and only talks to it through its public API. |
-| `scripts/`, `web/test/` | End-to-end checks (`e2e_sim.py`, `ws_bridge_test.py`, `bridge.integration.mjs`). |
+| `scripts/`, `web/test/` | End-to-end checks (`e2e_sim.py`, `e2e_re.py`, `ws_bridge_test.py`, `bridge.integration.mjs`, `re.integration.mjs`). |
 
 ## Run
 
@@ -43,7 +44,27 @@ An assistant embedded in the web UI can use Streamable HTTP instead: `POST http:
 | `capture_action_diff(action_name, duration_sec?=4, limit?=8)` | Ranked non-noise bit changes with before/after and signal candidates |
 | `register_dbc_signal(can_id, name, start_bit, length, factor, offset, byte_order?, is_signed?, unit?, min?, max?, comment?, replace?, message_name?)` | Validated commit into the in-memory DBC |
 | `decode_signals(can_id?)` | Physical values from the latest frames |
-| `import_dbc(dbc_text)` / `export_dbc()` | DBC in/out |
+| `import_dbc(dbc_text \| candidate)` / `export_dbc()` | DBC in/out |
+
+Reference-based reverse engineering (continuous signals; methodology in the MCP resource `canlab://docs/methodology`):
+
+| Tool | Purpose |
+|---|---|
+| `start_recording(name, reference?, prompt?, unit?, min?, max?, states?)` / `stop_recording(name)` / `list_recordings()` / `delete_recording(name)` | Record all frames (full payload, per channel) plus a time-aligned reference; `reference` = `sweep` / `holds` / `events` shows the matching input in the lab page |
+| `add_reference(kind, value?)` | Reference sample "now" (e.g. a value the user dictates); the page and `POST /api/reference` do the same |
+| `obd2_read(pids?, vin?, uds?, duration_sec?, confirm_transmit)` | Read-only OBD2 (01/09) and UDS 22 requests through the adapter (normal mode, ISO-TP flow control); without `confirm_transmit` it only returns the plan |
+| `reference_from_obd2(recording, pid)` / `reference_from_signal(recording, signal)` | Machine reference from OBD2 answers or a known DBC signal in the recording |
+| `import_trace(name, path\|text, sidecar_path?\|sidecar_text?)` | webCAN/CANsub CSV or candump log, optional `epoch;kind;label;value` reference sidecar |
+| `survey_bus(recording, baseline_recording?)` | Byte map (static / counter / checksum-like / signal), changing bits, delta vs baseline |
+| `correlate_signal(recording, type?, exclude_ids?, max_lag_s?, ref_window_s?)` | Rank (ID, byte, width, order, sign) by lag-searched Spearman + R², or (ID, bit) by event lift |
+| `bitsearch_signal(recording, can_id, lag_s?, min_len?, max_len?)` | Exhaustive start bit × length × order × sign with plausibility and parsimony |
+| `fit_signal(recording, can_id, start_bit, length, ..., register?)` | Theil-Sen scale/offset, bias-gated OEM rounding, rest = 0 anchor, optional registration |
+| `verify_signal(recording, signal)` | PASS / UNCONFIRMED (steady vs moving, wraps, slope/bias; holds; events) |
+| `check_dbc(recording, dbc_text? \| candidate?, expect?)` | Does a ready-made DBC fit this bus (IDs, lengths, counters) and which signals are confirmed |
+| `lookup_vehicle_dbc(query, year?, download?)` | CSS Electronics vehicle DBC database (800+ cars; needs internet; files keep their own licenses) |
+
+IDs accept a channel suffix (`0x1A0@1`); the same ID on two channels is two different messages.
+The live heatmap covers the first 8 bytes of CAN-FD frames; recordings and the `re` analysis use up to 64 bytes, DBC registration/decoding stays within 8 bytes.
 
 Bits use DBC Intel numbering: `bit = byte * 8 + bit_in_byte` (LSB = 0). While a capture runs, connected bridges receive `{"type":"capture","phase":"baseline|action","state":"started|finished",...}` so the UI can show the prompt and a countdown.
 
@@ -77,6 +98,10 @@ The bridge uses the adapter's hardware timestamps when the channel has them, oth
 1. Text hello (optional, first): `{"type":"hello","hw_timestamp":true,"timestamp_source":"adapter","bitrate":500000,"mode":"listen_only","device":"CANable 2.0"}` → `{"type":"ready"}`.
 2. Binary messages: one or more concatenated `gs_host_frame`s: classic 20 bytes / CAN-FD 76 bytes, plus 4 with `hw_timestamp` (without it the server timestamps on arrival).
 
+## Credits
+
+The reference-based workflow (survey → correlate → bitsearch → fit → verify, check_dbc, the vehicle DBC lookup and the methodology notes) is ported from and adapted to this edge/browser architecture from CSS Electronics' [CAN bus reverse engineering skills](https://github.com/CSS-Electronics/can-bus-reverse-engineering-skills) (MIT License) and their article [CAN bus reverse engineering with AI](https://www.csselectronics.com/pages/can-bus-reverse-engineering-ai-llm-claude). Not ported: the dashboard-video OCR reference (heavy Python OCR models) and the PNG plots (the tools return data instead).
+
 ## Wasm build
 
 ```bash
@@ -92,6 +117,7 @@ cargo test
 cargo run -p can_mcp_server -- --simulate & python3 scripts/e2e_sim.py
 cargo run -p can_mcp_server & python3 scripts/ws_bridge_test.py   # needs `pip install websockets`
 cargo run -p can_mcp_server & (cd web && npm test)                 # real driver + its simulator, Node 22+
+cargo run -p can_mcp_server -- --simulate & python3 scripts/e2e_re.py [--online]   # reference-based pipeline (--online: vehicle DBC lookup)
 ```
 
 License: MIT

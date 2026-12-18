@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use can_captur_core::dbc::{default_message_name, DbcDatabase, DbcSignal};
-use can_captur_core::{format_can_id, parse_can_id, ByteOrder};
+use can_captur_core::{format_can_id, format_key, parse_can_id, parse_key, ByteOrder};
 use serde_json::{json, Value};
 
 use crate::state::AppState;
@@ -19,7 +19,16 @@ pub type ToolResult = Result<ToolOutput, String>;
 const MAX_CAPTURE_SEC: f64 = 60.0;
 
 pub fn definitions() -> Value {
-    let can_id = json!({"type": "string", "description": "CAN identifier in hex, e.g. \"0x1A0\" (11-bit) or \"0x18FEF100\" (29-bit)."});
+    let mut all = match base_definitions() {
+        Value::Array(a) => a,
+        _ => vec![],
+    };
+    all.extend(crate::re_tools::definitions());
+    Value::Array(all)
+}
+
+fn base_definitions() -> Value {
+    let can_id = json!({"type": "string", "description": "CAN identifier in hex, e.g. \"0x1A0\" (11-bit) or \"0x18FEF100\" (29-bit); suffix @N for adapter channel N."});
     json!([
         {
             "name": "get_bus_summary",
@@ -90,8 +99,8 @@ pub fn definitions() -> Value {
         {
             "name": "import_dbc",
             "title": "Import DBC",
-            "description": "Parses DBC text (BO_/SG_/CM_ SG_) and merges it into the schema; same-named signals are replaced.",
-            "inputSchema": {"type": "object", "required": ["dbc_text"], "properties": {"dbc_text": {"type": "string"}}}
+            "description": "Parses DBC text (BO_/SG_/CM_ SG_) or a candidate downloaded with lookup_vehicle_dbc and merges it into the schema; same-named signals are replaced.",
+            "inputSchema": {"type": "object", "properties": {"dbc_text": {"type": "string"}, "candidate": {"type": "string"}}}
         },
         {
             "name": "export_dbc",
@@ -113,7 +122,7 @@ pub async fn call(state: &Arc<AppState>, name: &str, args: &Value) -> Option<Too
         "decode_signals" => decode_signals(state, args),
         "import_dbc" => import_dbc(state, args),
         "export_dbc" => Ok(ToolOutput::Text(state.engine().dbc.to_dbc_string())),
-        _ => return None,
+        _ => return crate::re_tools::call(state, name, args).await,
     })
 }
 
@@ -155,12 +164,13 @@ fn get_bus_summary(state: &Arc<AppState>, args: &Value) -> ToolResult {
 }
 
 fn get_bit_heatmap(state: &Arc<AppState>, args: &Value) -> ToolResult {
-    let (id, ext) = arg_id(args)?;
+    let s = arg_str(args, "can_id")?;
+    let key = parse_key(s).ok_or_else(|| format!("invalid can_id '{s}'"))?;
     let history = opt_u64(args, "history", 8).min(32) as usize;
     let h = state
         .engine()
-        .heatmap(id, ext, history)
-        .ok_or_else(|| format!("{} has not been seen on the bus", format_can_id(id, ext)))?;
+        .heatmap(key, history)
+        .ok_or_else(|| format!("{} has not been seen on the bus", format_key(key)))?;
     Ok(ToolOutput::Json(
         serde_json::to_value(h).map_err(|e| e.to_string())?,
     ))
@@ -191,12 +201,19 @@ async fn record(
         .try_lock()
         .map_err(|_| "another capture is already running; wait for it to finish".to_string())?;
     let id = state.engine().open_window();
+    let rec = format!("{phase}:{label}");
+    {
+        let mut e = state.engine();
+        e.delete_recording(&rec);
+        let _ = e.start_recording(&rec);
+    }
     state.emit(json!({"type": "capture", "phase": phase, "state": "started", "label": label, "duration_ms": (secs * 1000.0) as u64}));
     tokio::time::sleep(Duration::from_secs_f64(secs)).await;
     let w = state
         .engine()
         .close_window(id)
         .ok_or("capture window lost (engine was reset)")?;
+    let _ = state.engine().stop_recording(&rec);
     state.emit(json!({"type": "capture", "phase": phase, "state": "finished", "label": label, "frames": w.frames}));
     if w.frames == 0 {
         return Err("no CAN frames were received during the capture. Check that the adapter is connected in the web UI, the bitrate matches the vehicle (500 kbps for most OBD-II buses) and the ignition is on.".into());
@@ -234,7 +251,7 @@ async fn capture_action_diff(state: &Arc<AppState>, args: &Value) -> ToolResult 
     Ok(ToolOutput::Json(v))
 }
 
-fn register_dbc_signal(state: &Arc<AppState>, args: &Value) -> ToolResult {
+pub(crate) fn register_dbc_signal(state: &Arc<AppState>, args: &Value) -> ToolResult {
     let (id, ext) = arg_id(args)?;
     let name = arg_str(args, "name")?;
     let start_bit = args
@@ -294,7 +311,7 @@ fn register_dbc_signal(state: &Arc<AppState>, args: &Value) -> ToolResult {
     let mask = sig.mask()?;
 
     let mut engine = state.engine();
-    let st = engine.id_state(id, ext).cloned();
+    let st = engine.id_state_any_channel(id, ext).cloned();
     let mut warnings = vec![];
     let dlc = match &st {
         Some(s) => {
@@ -371,7 +388,7 @@ fn decode_signals(state: &Arc<AppState>, args: &Value) -> ToolResult {
         if filter.is_some_and(|f| f != (id, ext)) {
             continue;
         }
-        let Some(st) = engine.id_state(id, ext) else {
+        let Some(st) = engine.id_state_any_channel(id, ext) else {
             out.push(json!({"can_id": format_can_id(id, ext), "seen": false}));
             continue;
         };
@@ -381,6 +398,7 @@ fn decode_signals(state: &Arc<AppState>, args: &Value) -> ToolResult {
             is_extended: ext,
             dlc: st.dlc,
             payload: st.payload,
+            channel: 0,
         };
         let age_ms = engine.now_us().saturating_sub(st.last_ts) as f64 / 1000.0;
         out.push(json!({"can_id": format_can_id(id, ext), "age_ms": age_ms, "signals": engine.dbc.decode(&frame)}));
@@ -395,7 +413,16 @@ fn decode_signals(state: &Arc<AppState>, args: &Value) -> ToolResult {
 }
 
 fn import_dbc(state: &Arc<AppState>, args: &Value) -> ToolResult {
-    let db = DbcDatabase::parse(arg_str(args, "dbc_text")?)?;
+    let db = match args.get("candidate").and_then(Value::as_str) {
+        Some(c) => state
+            .candidates
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(c)
+            .cloned()
+            .ok_or_else(|| format!("no candidate DBC '{c}'"))?,
+        None => DbcDatabase::parse(arg_str(args, "dbc_text")?)?,
+    };
     let (msgs, sigs) = (db.messages.len(), db.signal_count());
     let mut engine = state.engine();
     engine.dbc.merge(db);

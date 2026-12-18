@@ -1,7 +1,8 @@
+use std::collections::BTreeMap;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
-use can_captur_core::Engine;
+use can_captur_core::{DbcDatabase, Engine};
 use serde::Serialize;
 use tokio::sync::broadcast;
 
@@ -17,6 +18,11 @@ pub struct SourceInfo {
     /// "adapter" (hardware timestamps) or "browser" (bridge clock).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timestamp_source: Option<String>,
+    /// Controller state reported by the bridge: {state, rxerr, txerr}.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bus_state: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_transmit_error: Option<String>,
 }
 
 pub struct AppState {
@@ -28,6 +34,11 @@ pub struct AppState {
     /// Events pushed to connected browsers (capture prompts, DBC updates).
     pub events: broadcast::Sender<String>,
     pub allow_origins: Vec<String>,
+    /// One OBD2/UDS session at a time.
+    pub diag_lock: tokio::sync::Mutex<()>,
+    /// DBC files downloaded from the vehicle database, by name, not yet merged into the schema.
+    pub candidates: Mutex<BTreeMap<String, DbcDatabase>>,
+    pub vehicle_index: Mutex<Option<serde_json::Value>>,
 }
 
 impl AppState {
@@ -41,6 +52,9 @@ impl AppState {
             capture_lock: tokio::sync::Mutex::new(()),
             events: broadcast::channel(64).0,
             allow_origins,
+            diag_lock: tokio::sync::Mutex::new(()),
+            candidates: Mutex::new(BTreeMap::new()),
+            vehicle_index: Mutex::new(None),
         }
     }
 

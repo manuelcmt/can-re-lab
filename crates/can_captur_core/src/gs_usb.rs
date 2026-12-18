@@ -34,8 +34,8 @@ pub struct GsHostFrame {
     pub dlc: u8,
     pub channel: u8,
     pub flags: u8,
-    /// First 8 payload bytes (the engine analyses classic-CAN-sized payloads).
-    pub data: [u8; 8],
+    /// Payload area (only the first `len` bytes are meaningful).
+    pub data: [u8; 64],
     /// Real payload length (up to 64 for CAN-FD).
     pub len: u8,
     pub timestamp_us: Option<u32>,
@@ -62,8 +62,9 @@ impl GsHostFrame {
         } else {
             dlc.min(8)
         };
-        let mut data = [0u8; 8];
-        data.copy_from_slice(&raw[12..20]);
+        let mut data = [0u8; 64];
+        let area = if fd { 64 } else { 8 };
+        data[..area].copy_from_slice(&raw[12..12 + area]);
         Some(Self {
             echo_id: u32_at(0),
             can_id,
@@ -117,7 +118,13 @@ impl GsHostFrame {
             is_extended: ext,
             dlc: dlc as u8,
             payload,
+            channel: self.channel.min(crate::frame::CHANNEL_MAX),
         }
+    }
+
+    /// The meaningful payload bytes (up to 64 for CAN-FD).
+    pub fn payload(&self) -> &[u8] {
+        &self.data[..self.len.min(64) as usize]
     }
 
     /// Serialises back to the wire format (used by the simulator and tests).
@@ -126,7 +133,7 @@ impl GsHostFrame {
         out.extend_from_slice(&self.echo_id.to_le_bytes());
         out.extend_from_slice(&self.can_id.to_le_bytes());
         out.extend_from_slice(&[self.dlc, self.channel, self.flags, 0]);
-        out.extend_from_slice(&self.data);
+        out.extend_from_slice(&self.data[..if self.is_fd() { 64 } else { 8 }]);
         if let Some(ts) = self.timestamp_us {
             out.extend_from_slice(&ts.to_le_bytes());
         }
@@ -139,13 +146,15 @@ impl GsHostFrame {
         } else {
             f.id
         };
+        let mut data = [0u8; 64];
+        data[..8].copy_from_slice(&f.payload);
         Self {
             echo_id: GS_ECHO_ID_RX,
             can_id,
             dlc: f.dlc,
-            channel: 0,
+            channel: f.channel,
             flags: 0,
-            data: f.payload,
+            data,
             len: f.dlc,
             timestamp_us: hw_timestamp.then_some(f.timestamp_us as u32),
         }

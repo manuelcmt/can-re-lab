@@ -26,6 +26,100 @@ pub struct Controls {
     pub driver_door_open: bool,
 }
 
+/// Frames the host "transmits" to the simulated car (OBD2/UDS requests, flow control).
+static INBOX: Mutex<Vec<CanFrame>> = Mutex::new(Vec::new());
+
+pub fn transmit(frames: &[CanFrame]) {
+    INBOX
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .extend_from_slice(frames);
+}
+
+const VIN: &[u8; 17] = b"1HGCM82633A004352";
+
+/// Fake engine ECU at 0x7E0/0x7E8: OBD2 mode 01 (0C rpm, 0D speed, 05 coolant, 11 throttle),
+/// mode 09 PID 02 VIN and UDS 22 F190 VIN as ISO-TP multi-frame answers.
+#[derive(Default)]
+struct Ecu {
+    pending: Vec<[u8; 8]>,
+}
+
+impl Ecu {
+    fn handle(
+        &mut self,
+        f: &CanFrame,
+        speed: f64,
+        rpm: f64,
+        throttle: f64,
+        out: &mut Vec<CanFrame>,
+    ) {
+        if f.is_extended || !(f.id == 0x7DF || f.id == 0x7E0) {
+            return;
+        }
+        let d = f.payload;
+        let pad = |mut v: Vec<u8>| {
+            v.resize(8, 0xAA);
+            let mut a = [0u8; 8];
+            a.copy_from_slice(&v);
+            a
+        };
+        let mut answer = |payload: Vec<u8>, pending: &mut Vec<[u8; 8]>| {
+            if payload.len() <= 7 {
+                let mut v = vec![payload.len() as u8];
+                v.extend(payload);
+                out.push(CanFrame::new(0, 0x7E8, false, &pad(v)));
+            } else {
+                let mut v = vec![0x10 | (payload.len() >> 8) as u8, payload.len() as u8];
+                v.extend_from_slice(&payload[..6]);
+                out.push(CanFrame::new(0, 0x7E8, false, &pad(v)));
+                for (i, chunk) in payload[6..].chunks(7).enumerate() {
+                    let mut c = vec![0x20 | ((i + 1) % 16) as u8];
+                    c.extend_from_slice(chunk);
+                    pending.push(pad(c));
+                }
+            }
+        };
+        match (d[0] >> 4, d[1], d[2]) {
+            (3, ..) => {
+                // flow control from the tester: release the consecutive frames
+                for c in self.pending.drain(..) {
+                    out.push(CanFrame::new(0, 0x7E8, false, &c));
+                }
+            }
+            (0, 0x01, pid) => {
+                let data: Option<Vec<u8>> = match pid {
+                    0x00 => Some(vec![0x18, 0x18, 0x80, 0x00]),
+                    0x05 => Some(vec![0x5C]),
+                    0x0C => Some(((rpm * 4.0) as u16).to_be_bytes().to_vec()),
+                    0x0D => Some(vec![speed.round().clamp(0.0, 255.0) as u8]),
+                    0x11 => Some(vec![(throttle * 2.55) as u8]),
+                    _ => None,
+                };
+                if let Some(data) = data {
+                    let mut p = vec![0x41, pid];
+                    p.extend(data);
+                    answer(p, &mut self.pending);
+                } else if f.id == 0x7E0 {
+                    answer(vec![0x7F, 0x01, 0x12], &mut self.pending);
+                }
+            }
+            (0, 0x09, 0x02) => {
+                let mut p = vec![0x49, 0x02, 0x01];
+                p.extend_from_slice(VIN);
+                answer(p, &mut self.pending);
+            }
+            (0, 0x22, 0xF1) if d[3] == 0x90 => {
+                let mut p = vec![0x62, 0xF1, 0x90];
+                p.extend_from_slice(VIN);
+                answer(p, &mut self.pending);
+            }
+            (0, svc, _) if f.id == 0x7E0 => answer(vec![0x7F, svc, 0x11], &mut self.pending),
+            _ => {}
+        }
+    }
+}
+
 static CONTROLS: Mutex<Controls> = Mutex::new(Controls {
     brake: false,
     throttle: 0.0,
@@ -102,13 +196,26 @@ pub async fn run(state: Arc<AppState>) {
         rng
     };
     let mut rpm = 800.0f64;
+    let mut speed = 0.0f64;
+    let mut ecu = Ecu::default();
     loop {
         tick.tick().await;
         let now_ms = state.started.elapsed().as_millis() as u64;
         let c = controls();
         let target = 800.0 + c.throttle * 45.0;
         rpm += (target - rpm) * 0.05;
+        // simple longitudinal model: throttle accelerates towards 1.6 km/h per %, brake decelerates
+        let accel = (c.throttle * 1.6 - speed) * 0.004 - if c.brake { 0.08 } else { 0.0 };
+        speed = (speed + accel).max(0.0);
         let mut buf = Vec::new();
+        let mut replies = vec![];
+        for f in std::mem::take(&mut *INBOX.lock().unwrap_or_else(|p| p.into_inner())) {
+            ecu.handle(&f, speed, rpm, c.throttle, &mut replies);
+        }
+        for mut f in replies {
+            f.timestamp_us = state.host_ts_us();
+            buf.extend(GsHostFrame::from_can_frame(&f, true).encode());
+        }
         for m in msgs.iter_mut() {
             if now_ms < m.next_ms {
                 continue;
@@ -135,7 +242,8 @@ pub async fn run(state: Arc<AppState>) {
                 }
                 0x1F5 => {
                     d[3] = 0x04; // gear D
-                    d[0..2].copy_from_slice(&((c.throttle * 30.0) as u16).to_le_bytes());
+                                 // vehicle speed, u16 little-endian, 0.01 km/h
+                    d[0..2].copy_from_slice(&((speed * 100.0) as u16).to_le_bytes());
                 }
                 0x204 => {
                     d[1] = (c.throttle.clamp(0.0, 100.0) * 2.5) as u8;
@@ -163,17 +271,13 @@ pub async fn run(state: Arc<AppState>) {
                     d[5] = 0xC3;
                 }
             }
-            let f = CanFrame {
-                timestamp_us: now_ms * 1000,
-                id: m.id,
-                is_extended: m.ext,
-                dlc: 8,
-                payload: d,
-            };
+            let f = CanFrame::new(now_ms * 1000, m.id, m.ext, &d);
             buf.extend(GsHostFrame::from_can_frame(&f, true).encode());
         }
         if !buf.is_empty() {
-            state.engine().push_gs_usb_buffer(&buf, true, 0);
+            state
+                .engine()
+                .push_gs_usb_buffer(&buf, true, state.host_ts_us());
         }
     }
 }

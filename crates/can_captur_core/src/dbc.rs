@@ -8,7 +8,7 @@ use crate::frame::{format_can_id, id_key, key_parts, CanFrame};
 
 pub const DEFAULT_NODE: &str = "Vector__XXX";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ByteOrder {
     /// `@1`: Intel. `start_bit` is the LSB position.
@@ -280,7 +280,7 @@ impl DbcDatabase {
     }
 
     pub fn decode(&self, frame: &CanFrame) -> Vec<DecodedSignal> {
-        let Some(msg) = self.messages.get(&frame.key()) else {
+        let Some(msg) = self.messages.get(&id_key(frame.id, frame.is_extended)) else {
             return vec![];
         };
         msg.signals

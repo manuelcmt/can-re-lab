@@ -39,7 +39,9 @@ pub fn router(state: Arc<AppState>, simulate: bool) -> Router {
         )
         .route("/api/status", get(status))
         .route("/api/dbc", get(download_dbc))
-        .route("/api/reset", post(reset));
+        .route("/api/reset", post(reset))
+        .route("/api/reference", post(post_reference))
+        .route("/api/recordings", get(list_recordings));
     if simulate {
         r = r.route("/sim", post(sim::control).get(sim::get_state));
     }
@@ -109,6 +111,50 @@ async fn download_dbc(State(state): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
+/// `POST /api/reference {"kind":"value|anchor|event","value":12.5,"label":"..","t_bus_us":..}`.
+/// Without `t_bus_us` the sample is timestamped now (host clock mapped onto the bus clock).
+async fn post_reference(State(state): State<Arc<AppState>>, Json(v): Json<Value>) -> Response {
+    match add_reference(&state, &v) {
+        Ok(n) => Json(json!({"recordings": n})).into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e).into_response(),
+    }
+}
+
+pub fn add_reference(state: &AppState, v: &Value) -> Result<usize, String> {
+    use can_captur_core::re::{RefKind, RefSample};
+    let kind = v
+        .get("kind")
+        .and_then(Value::as_str)
+        .and_then(RefKind::parse)
+        .ok_or("kind must be value, anchor or event")?;
+    let value = v.get("value").and_then(Value::as_f64).unwrap_or(f64::NAN);
+    if kind != RefKind::Event && !value.is_finite() {
+        return Err("value must be a number".into());
+    }
+    let host = state.host_ts_us();
+    let mut e = state.engine();
+    let t_us = match v.get("t_bus_us").and_then(Value::as_u64) {
+        Some(t) if t <= u32::MAX as u64 => e.extend_bus_ts32(t as u32),
+        Some(t) => t,
+        None => e.bus_time_for_host(host),
+    };
+    let n = e.add_reference(RefSample {
+        t_us,
+        kind,
+        value,
+        label: v.get("label").and_then(Value::as_str).map(str::to_string),
+    });
+    if n == 0 {
+        return Err("no recording is running; start one with start_recording".into());
+    }
+    Ok(n)
+}
+
+async fn list_recordings(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let e = state.engine();
+    Json(json!({"active": e.active_recordings(), "recordings": e.recordings()}))
+}
+
 async fn reset(State(state): State<Arc<AppState>>) -> StatusCode {
     state.engine().reset();
     StatusCode::NO_CONTENT
@@ -124,7 +170,10 @@ async fn ws_upgrade(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) ->
 ///   (optional, send first)
 /// - binary: one or more concatenated `gs_host_frame`s (classic 20/24 bytes, CAN-FD 76/80 bytes;
 ///   the larger sizes when hw_timestamp is set)
-/// - server → client text events: `{"type":"capture",...}`, `{"type":"dbc",...}`
+/// - text `{"type":"reference","kind":"value|anchor|event","value":..,"t_bus_us":..}` (reference input)
+/// - text `{"type":"bus_state","state":"ERROR_ACTIVE","rxerr":0,"txerr":0}`
+/// - server → client text events: `{"type":"capture",...}`, `{"type":"dbc",...}`,
+///   `{"type":"reference_ui",...}`, `{"type":"transmit","frames":[...]}` (bridge in normal mode only)
 async fn bridge(state: Arc<AppState>, mut socket: WebSocket) {
     state.source().bridge_clients += 1;
     eprintln!("[can-mcp] bridge client connected");
@@ -145,6 +194,23 @@ async fn bridge(state: Arc<AppState>, mut socket: WebSocket) {
                     }
                     Message::Text(t) => {
                         let Ok(v) = serde_json::from_str::<Value>(&t) else { continue };
+                        match v.get("type").and_then(Value::as_str) {
+                            Some("reference") => {
+                                if let Err(e) = add_reference(&state, &v) {
+                                    let _ = socket.send(Message::Text(json!({"type": "error", "message": e}).to_string().into())).await;
+                                }
+                                continue;
+                            }
+                            Some("bus_state") => {
+                                state.source().bus_state = Some(v.clone());
+                                continue;
+                            }
+                            Some("transmit_result") => {
+                                state.source().last_transmit_error = v.get("error").and_then(Value::as_str).map(str::to_string);
+                                continue;
+                            }
+                            _ => {}
+                        }
                         if v.get("type").and_then(Value::as_str) == Some("hello") {
                             hw_timestamp = v.get("hw_timestamp").and_then(Value::as_bool).unwrap_or(false);
                             let bitrate = v.get("bitrate").and_then(Value::as_u64).map(|b| b as u32);

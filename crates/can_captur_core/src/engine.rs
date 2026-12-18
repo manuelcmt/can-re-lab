@@ -1,13 +1,16 @@
 //! Streaming analysis engine: per-ID metrics, bit-state matrices, capture windows and action diffs.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
 use serde::Serialize;
 
 use crate::bits::{BitClass, BitStateMatrix};
 use crate::dbc::{DbcDatabase, DecodedSignal};
-use crate::frame::{format_can_id, hex_bytes, id_key, key_parts, CanFrame};
+use crate::frame::{format_key, hex_bytes, key_parts, CanFrame};
 use crate::gs_usb::{GsHostFrame, TimestampExtender};
+use crate::re::obd2::is_diag_response;
+use crate::re::trace::{RefSample, Trace, TraceInfo};
 
 pub const HISTORY_LEN: usize = 32;
 const DT_EMA_ALPHA: f64 = 0.1;
@@ -17,6 +20,7 @@ const STALE_MIN_US: u64 = 500_000;
 
 #[derive(Debug, Clone)]
 pub struct IdState {
+    pub key: u32,
     pub id: u32,
     pub is_extended: bool,
     pub count: u64,
@@ -32,6 +36,7 @@ pub struct IdState {
 impl IdState {
     fn new(f: &CanFrame) -> Self {
         Self {
+            key: f.key(),
             id: f.id,
             is_extended: f.is_extended,
             count: 0,
@@ -88,8 +93,12 @@ pub struct BusSummary {
     pub bitrate: Option<u32>,
     pub error_frames: u64,
     pub overflows: u64,
+    /// CAN-FD frames longer than 8 bytes: the live heatmap covers their first 8 bytes,
+    /// recordings keep the full payload.
     #[serde(skip_serializing_if = "is_zero")]
-    pub fd_frames_skipped: u64,
+    pub fd_frames_over_8_bytes: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recording: Vec<String>,
     pub baseline_captured: bool,
     pub dbc_signals: usize,
     pub ids: Vec<IdMetrics>,
@@ -302,8 +311,14 @@ pub struct Engine {
     last_ts: u64,
     error_frames: u64,
     overflows: u64,
-    fd_skipped: u64,
+    fd_large: u64,
     ts_ext: TimestampExtender,
+    /// min(host clock - bus clock) over received frames, to place host-timed events on the bus clock.
+    host_minus_bus: Option<i64>,
+    active_recordings: BTreeMap<String, Trace>,
+    recordings: BTreeMap<String, Arc<Trace>>,
+    /// Diagnostic responses (0x7E8.., 0x18DAF1xx) collected while an OBD2/UDS session runs.
+    diag_inbox: Option<Vec<CanFrame>>,
     windows: HashMap<WindowId, Window>,
     next_window: WindowId,
     baseline: Option<Baseline>,
@@ -334,12 +349,19 @@ impl Engine {
         self.baseline.as_ref()
     }
 
-    pub fn id_state(&self, id: u32, is_extended: bool) -> Option<&IdState> {
-        self.ids.get(&id_key(id, is_extended))
+    pub fn id_state(&self, key: u32) -> Option<&IdState> {
+        self.ids.get(&key)
     }
 
-    pub fn set_muted(&mut self, id: u32, is_extended: bool, muted: bool) {
-        let k = id_key(id, is_extended);
+    /// Latest state of an identifier on any channel (the busiest one).
+    pub fn id_state_any_channel(&self, id: u32, is_extended: bool) -> Option<&IdState> {
+        self.ids
+            .values()
+            .filter(|s| s.id == id && s.is_extended == is_extended)
+            .max_by_key(|s| s.count)
+    }
+
+    pub fn set_muted(&mut self, k: u32, muted: bool) {
         if muted {
             self.muted.insert(k);
         } else {
@@ -347,19 +369,109 @@ impl Engine {
         }
     }
 
-    /// Clears all statistics, the baseline and windows. Keeps the DBC schema.
+    /// Clears all statistics, the baseline, windows and active recordings. Keeps the DBC schema
+    /// and finished recordings.
     pub fn reset(&mut self) {
         let dbc = std::mem::take(&mut self.dbc);
+        let recordings = std::mem::take(&mut self.recordings);
         let bitrate = self.bitrate;
         *self = Self {
             dbc,
             bitrate,
+            recordings,
             ..Self::default()
         };
     }
 
+    // --- recordings ---
+
+    pub fn start_recording(&mut self, name: &str) -> Result<(), String> {
+        if self.active_recordings.contains_key(name) {
+            return Err(format!("recording '{name}' is already running"));
+        }
+        let mut t = Trace::new(name);
+        t.start_us = Some(self.last_ts);
+        self.active_recordings.insert(name.to_string(), t);
+        Ok(())
+    }
+
+    pub fn stop_recording(&mut self, name: &str) -> Result<Arc<Trace>, String> {
+        let mut t = self
+            .active_recordings
+            .remove(name)
+            .ok_or_else(|| format!("no active recording '{name}'"))?;
+        t.end_us = Some(t.end_us.unwrap_or(self.last_ts).max(self.last_ts));
+        let t = Arc::new(t);
+        self.recordings.insert(name.to_string(), t.clone());
+        Ok(t)
+    }
+
+    pub fn active_recordings(&self) -> Vec<String> {
+        self.active_recordings.keys().cloned().collect()
+    }
+
+    pub fn active_recording_info(&self, name: &str) -> Option<TraceInfo> {
+        self.active_recordings.get(name).map(|t| t.info())
+    }
+
+    pub fn recording(&self, name: &str) -> Option<Arc<Trace>> {
+        self.recordings.get(name).cloned()
+    }
+
+    pub fn recordings(&self) -> Vec<TraceInfo> {
+        self.recordings.values().map(|t| t.info()).collect()
+    }
+
+    pub fn insert_recording(&mut self, t: Trace) -> Arc<Trace> {
+        let t = Arc::new(t);
+        self.recordings.insert(t.name.clone(), t.clone());
+        t
+    }
+
+    pub fn delete_recording(&mut self, name: &str) -> bool {
+        self.recordings.remove(name).is_some() | self.active_recordings.remove(name).is_some()
+    }
+
+    /// Adds a reference sample to every active recording. Returns how many received it.
+    pub fn add_reference(&mut self, s: RefSample) -> usize {
+        for t in self.active_recordings.values_mut() {
+            t.add_reference(s.clone());
+        }
+        self.active_recordings.len()
+    }
+
+    /// Bus-clock time (us) that corresponds to a host-clock time.
+    pub fn bus_time_for_host(&self, host_us: u64) -> u64 {
+        match self.host_minus_bus {
+            Some(d) => (host_us as i64 - d).max(0) as u64,
+            None => host_us,
+        }
+    }
+
+    /// Extends a 32-bit bus timestamp (adapter/bridge clock) to the 64-bit timeline, choosing the
+    /// wrap that lands closest to the latest frame.
+    pub fn extend_bus_ts32(&self, ts: u32) -> u64 {
+        let base = self.last_ts & !0xFFFF_FFFF;
+        [base.wrapping_sub(1 << 32), base, base + (1 << 32)]
+            .into_iter()
+            .map(|b| b | ts as u64)
+            .min_by_key(|c| c.abs_diff(self.last_ts))
+            .unwrap_or(ts as u64)
+    }
+
+    pub fn set_diag_capture(&mut self, on: bool) {
+        self.diag_inbox = on.then(Vec::new);
+    }
+
+    pub fn take_diag_frames(&mut self) -> Vec<CanFrame> {
+        self.diag_inbox
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    }
+
     /// Ingests one parsed `gs_host_frame`. `host_ts_us` is used when no hardware timestamp is present.
-    /// Returns false when it was not a usable data frame (error frame, or CAN-FD payload > 8 bytes).
+    /// Returns false for error frames.
     pub fn push_gs_host_frame(&mut self, g: &GsHostFrame, host_ts_us: u64) -> bool {
         if g.is_overflow() {
             self.overflows += 1;
@@ -369,14 +481,17 @@ impl Engine {
             return false;
         }
         if g.len > 8 {
-            self.fd_skipped += 1;
-            return false;
+            self.fd_large += 1;
         }
         let ts = match g.timestamp_us {
             Some(t) => self.ts_ext.extend(t),
             None => host_ts_us,
         };
-        self.push_frame(g.to_can_frame(ts));
+        if host_ts_us > 0 {
+            let d = host_ts_us as i64 - ts as i64;
+            self.host_minus_bus = Some(self.host_minus_bus.map_or(d, |m| m.min(d)));
+        }
+        self.push_frame_data(g.to_can_frame(ts), g.payload());
         true
     }
 
@@ -400,6 +515,19 @@ impl Engine {
     }
 
     pub fn push_frame(&mut self, f: CanFrame) {
+        self.push_frame_data(f, &f.payload[..f.dlc.min(8) as usize]);
+    }
+
+    /// Ingests a frame; `data` is the full payload (up to 64 bytes) kept by recordings.
+    pub fn push_frame_data(&mut self, f: CanFrame, data: &[u8]) {
+        for t in self.active_recordings.values_mut() {
+            t.push(f.timestamp_us, f.key(), data);
+        }
+        if let Some(inbox) = self.diag_inbox.as_mut() {
+            if is_diag_response(f.id, f.is_extended) && inbox.len() < 10_000 {
+                inbox.push(f);
+            }
+        }
         self.total_frames += 1;
         self.first_ts.get_or_insert(f.timestamp_us);
         self.last_ts = self.last_ts.max(f.timestamp_us);
@@ -450,7 +578,7 @@ impl Engine {
                     Some(_) => BitClass::EventTrigger,
                 };
                 IdMetrics {
-                    id: format_can_id(st.id, st.is_extended),
+                    id: format_key(*k),
                     count: st.count,
                     hz: round(st.frequency_hz(), 1),
                     dt_ms: round(st.mean_dt_ms, 2),
@@ -482,7 +610,8 @@ impl Engine {
             bitrate: self.bitrate,
             error_frames: self.error_frames,
             overflows: self.overflows,
-            fd_frames_skipped: self.fd_skipped,
+            fd_frames_over_8_bytes: self.fd_large,
+            recording: self.active_recordings(),
             baseline_captured: self.baseline.is_some(),
             dbc_signals: self.dbc.signal_count(),
             ids,
@@ -490,9 +619,9 @@ impl Engine {
         }
     }
 
-    pub fn heatmap(&self, id: u32, is_extended: bool, history: usize) -> Option<Heatmap> {
-        let key = id_key(id, is_extended);
+    pub fn heatmap(&self, key: u32, history: usize) -> Option<Heatmap> {
         let st = self.ids.get(&key)?;
+        let (id, is_extended) = key_parts(key);
         let noise = self
             .baseline
             .as_ref()
@@ -537,9 +666,10 @@ impl Engine {
             is_extended,
             dlc: st.dlc,
             payload: st.payload,
+            channel: crate::frame::key_channel(key),
         };
         Some(Heatmap {
-            id: format_can_id(id, is_extended),
+            id: format_key(key),
             count: st.count,
             hz: round(st.frequency_hz(), 1),
             dlc: st.dlc,
@@ -593,13 +723,10 @@ impl Engine {
         let mut noisy: Vec<NoisyId> = ids
             .iter()
             .filter(|(_, b)| b.noise_mask != 0)
-            .map(|(k, b)| {
-                let (id, ext) = key_parts(*k);
-                NoisyId {
-                    id: format_can_id(id, ext),
-                    noise_bits: b.noise_mask.count_ones(),
-                    noise_mask: hex_bytes(&b.noise_mask.to_le_bytes()),
-                }
+            .map(|(k, b)| NoisyId {
+                id: format_key(*k),
+                noise_bits: b.noise_mask.count_ones(),
+                noise_mask: hex_bytes(&b.noise_mask.to_le_bytes()),
             })
             .collect();
         noisy.sort_by_key(|n| std::cmp::Reverse(n.noise_bits));
@@ -639,8 +766,7 @@ impl Engine {
         let mut changed_ids = vec![];
         let mut rate_changes = vec![];
         for (k, e) in &w.per_id {
-            let (id, ext) = key_parts(*k);
-            let name = format_can_id(id, ext);
+            let name = format_key(*k);
             let base = baseline.ids.get(k);
             let action_hz = if duration_s > 0.0 {
                 e.count as f64 / duration_s
@@ -724,10 +850,7 @@ impl Engine {
             .ids
             .iter()
             .filter(|(k, b)| b.hz >= 2.0 && !w.per_id.contains_key(k) && duration_s >= 1.0)
-            .map(|(k, _)| {
-                let (id, ext) = key_parts(*k);
-                format_can_id(id, ext)
-            })
+            .map(|(k, _)| format_key(*k))
             .collect();
         changed_ids.sort_by(|a, b| {
             b.score
@@ -839,6 +962,7 @@ mod tests {
             is_extended: false,
             dlc: 8,
             payload: data,
+            channel: 0,
         }
     }
 
@@ -923,7 +1047,7 @@ mod tests {
         assert_eq!(s.ids[0].id, "0x7E8");
         assert!((s.ids[0].hz - 100.0).abs() < 0.5, "{}", s.ids[0].hz);
         assert!(s.bus_load_pct.unwrap() > 0.0);
-        let h = e.heatmap(0x7E8, false, 4).unwrap();
+        let h = e.heatmap(crate::frame::id_key(0x7E8, false), 4).unwrap();
         assert_eq!(h.grid.len(), 8);
         assert_eq!(&h.grid[0][7..8], "C");
         assert_eq!(h.history.len(), 4);

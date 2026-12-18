@@ -7,6 +7,8 @@ pub struct CanFrame {
     pub is_extended: bool,
     pub dlc: u8,
     pub payload: [u8; 8],
+    /// Adapter channel (0..=3).
+    pub channel: u8,
 }
 
 impl CanFrame {
@@ -20,12 +22,18 @@ impl CanFrame {
             is_extended,
             dlc: n as u8,
             payload,
+            channel: 0,
         }
     }
 
-    /// Key that keeps 11-bit and 29-bit identifiers with the same numeric value apart.
+    pub fn with_channel(mut self, channel: u8) -> Self {
+        self.channel = channel & CHANNEL_MAX;
+        self
+    }
+
+    /// Key that keeps 11-bit/29-bit identifiers and adapter channels apart.
     pub fn key(&self) -> u32 {
-        id_key(self.id, self.is_extended)
+        key_of(self.id, self.is_extended, self.channel)
     }
 
     /// Payload as a little-endian u64: bit `n` is byte `n / 8`, bit `n % 8` (DBC Intel numbering).
@@ -34,16 +42,48 @@ impl CanFrame {
     }
 }
 
-pub(crate) fn id_key(id: u32, is_extended: bool) -> u32 {
-    if is_extended {
-        id | 0x8000_0000
-    } else {
-        id
+pub const CHANNEL_MAX: u8 = 3;
+
+/// Channel-independent key (used by the DBC schema).
+pub fn id_key(id: u32, is_extended: bool) -> u32 {
+    key_of(id, is_extended, 0)
+}
+
+/// Packs identifier, IDE flag and channel (bits 29..30) into one key.
+pub fn key_of(id: u32, is_extended: bool, channel: u8) -> u32 {
+    (id & 0x1FFF_FFFF)
+        | if is_extended { 0x8000_0000 } else { 0 }
+        | ((channel & CHANNEL_MAX) as u32) << 29
+}
+
+pub fn key_parts(key: u32) -> (u32, bool) {
+    (key & 0x1FFF_FFFF, key & 0x8000_0000 != 0)
+}
+
+pub fn key_channel(key: u32) -> u8 {
+    ((key >> 29) & 3) as u8
+}
+
+/// `0x1A0` on channel 0, `0x1A0@1` on channel 1.
+pub fn format_key(key: u32) -> String {
+    let (id, ext) = key_parts(key);
+    match key_channel(key) {
+        0 => format_can_id(id, ext),
+        ch => format!("{}@{ch}", format_can_id(id, ext)),
     }
 }
 
-pub(crate) fn key_parts(key: u32) -> (u32, bool) {
-    (key & 0x1FFF_FFFF, key & 0x8000_0000 != 0)
+/// Parses `0x1A0`, `0x18FEF100` or `0x1A0@1` (channel suffix) into a key.
+pub fn parse_key(s: &str) -> Option<u32> {
+    let (id, ch) = match s.trim().split_once('@') {
+        Some((id, ch)) => (
+            id,
+            ch.trim().parse::<u8>().ok().filter(|c| *c <= CHANNEL_MAX)?,
+        ),
+        None => (s, 0),
+    };
+    let (id, ext) = parse_can_id(id)?;
+    Some(key_of(id, ext, ch))
 }
 
 /// `0x1A0` for standard IDs, `0x18FEF100` (8 hex digits) for extended IDs.
@@ -97,5 +137,10 @@ mod tests {
         assert_eq!(parse_can_id("zz"), None);
         assert_eq!(format_can_id(0x1A0, false), "0x1A0");
         assert_eq!(format_can_id(0x100, true), "0x00000100");
+        let k = parse_key("0x1A0@2").unwrap();
+        assert_eq!((key_parts(k), key_channel(k)), ((0x1A0, false), 2));
+        assert_eq!(format_key(k), "0x1A0@2");
+        assert_eq!(parse_key("0x18FEF100"), Some(key_of(0x18FE_F100, true, 0)));
+        assert_eq!(parse_key("0x1A0@9"), None);
     }
 }

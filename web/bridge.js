@@ -13,6 +13,8 @@
 //   await bridge.connect();
 //
 // attach() registers a driver detector, so the app can keep using recv() and its own detectors.
+// The bridge also executes server `transmit` requests (OBD2/UDS reads, only in normal mode),
+// sends reference samples (sendReference) on the bus clock, and reports the controller state.
 // Frames are re-encoded as gs_host_frames (always with a timestamp: the adapter's when HW
 // timestamps are on, otherwise the browser's) and coalesced every `flushMs`.
 // The driver is duck-typed (any channel with addDetector/removeDetector), so this file has no
@@ -56,8 +58,12 @@ export class CanLabBridge {
     maxBufferedBytes = 4 << 20,
     onEvent = () => {},
     onStatus = () => {},
+    onBusState = () => {},
+    busStateMs = 1000,
   } = {}) {
-    Object.assign(this, { url, bitrate, mode, device, flushMs, maxBufferedBytes, onEvent, onStatus });
+    Object.assign(this, { url, bitrate, mode, device, flushMs, maxBufferedBytes, onEvent, onStatus, onBusState, busStateMs });
+    this.busOffsetUs = null; // min(browser clock - adapter clock), to stamp references on the bus clock
+    this.stateTimer = null;
     this.timestampSource = 'browser';
     this.chunks = [];
     this.pending = 0;
@@ -77,17 +83,47 @@ export class CanLabBridge {
     if (device) this.device = device;
     const hwTs = Boolean(channel.hwTs);
     this.timestampSource = hwTs ? 'adapter' : 'browser';
+    this.busOffsetUs = null;
     const detector = {
       matches: () => true,
-      onDetect: (frame) => this.pushFrame(frame, hwTs ? frame.timestampUs : this.#browserTs(), channel.index ?? 0),
+      onDetect: (frame) => {
+        if (hwTs) {
+          const d = this.#browserTs() - frame.timestampUs;
+          if (this.busOffsetUs === null || d < this.busOffsetUs) this.busOffsetUs = d;
+        }
+        this.pushFrame(frame, hwTs ? frame.timestampUs : this.#browserTs(), channel.index ?? 0);
+      },
     };
     channel.addDetector(detector);
     this.attached = { channel, detector };
     this.#hello();
+    if (typeof channel.getState === 'function' && (channel.feature ?? 0) & (1 << 13)) {
+      this.stateTimer = setInterval(async () => {
+        try {
+          const st = await channel.getState();
+          const msg = { type: 'bus_state', state: st.name, rxerr: st.rxerr, txerr: st.txerr };
+          this.onBusState(msg);
+          if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg));
+        } catch {
+          /* channel stopped or device gone */
+        }
+      }, this.busStateMs);
+    }
     return () => this.detach();
   }
 
+  /** Sends a reference sample (kind: 'value' | 'anchor' | 'event') stamped now on the bus clock. */
+  sendReference(kind, value, label) {
+    if (this.ws?.readyState !== WebSocket.OPEN) return false;
+    const now = this.#browserTs();
+    const tBus = this.timestampSource === 'adapter' && this.busOffsetUs !== null ? now - this.busOffsetUs : now;
+    this.ws.send(JSON.stringify({ type: 'reference', kind, value, label, t_bus_us: tBus >>> 0 }));
+    return true;
+  }
+
   detach() {
+    clearInterval(this.stateTimer);
+    this.stateTimer = null;
     if (!this.attached) return;
     this.attached.channel.removeDetector(this.attached.detector);
     this.attached = null;
@@ -107,11 +143,14 @@ export class CanLabBridge {
       };
       ws.onmessage = (m) => {
         if (typeof m.data !== 'string') return;
+        let ev;
         try {
-          this.onEvent(JSON.parse(m.data));
+          ev = JSON.parse(m.data);
         } catch {
-          /* not JSON */
+          return;
         }
+        if (ev.type === 'transmit') this.#transmit(ev.frames ?? []);
+        this.onEvent(ev);
       };
       ws.onerror = () => {};
       ws.onclose = () => {
@@ -169,6 +208,27 @@ export class CanLabBridge {
     this.pending += bytes.byteLength;
     if (this.pending >= 16384) this.flush();
     else if (!this.timer) this.timer = setTimeout(() => this.flush(), this.flushMs);
+  }
+
+  async #transmit(frames) {
+    const reply = (error) => this.ws?.readyState === WebSocket.OPEN &&
+      this.ws.send(JSON.stringify({ type: 'transmit_result', ok: !error, error }));
+    if (!this.attached) return reply('no adapter channel attached');
+    if (this.mode !== 'normal') return reply(`adapter is in ${this.mode} mode; transmitting needs normal mode`);
+    try {
+      for (const f of frames) {
+        const id = parseInt(String(f.id).replace(/^0x/i, ''), 16);
+        const data = Uint8Array.from((f.data ?? '').match(/../g) ?? [], (h) => parseInt(h, 16));
+        // duck-typed gsusb-web Frame
+        await this.attached.channel.send({
+          canId: (f.ext ? (id & 0x1fffffff) | EFF_FLAG : id & 0x7ff) >>> 0,
+          data, flags: 0, isFd: false, isBrs: false, isEsi: false,
+        });
+      }
+      reply(null);
+    } catch (e) {
+      reply(String(e?.message ?? e));
+    }
   }
 
   #browserTs() {

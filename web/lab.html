@@ -16,12 +16,36 @@
   #stats { font: 12px ui-monospace, monospace; }
   #log { font: 12px/1.3 ui-monospace, monospace; height: 40vh; overflow: auto; border: 1px solid #8884; padding: 6px; white-space: pre; }
   .ok { color: #16a34a; } .bad { color: #dc2626; }
+  #refPanel { border: 2px solid #f59e0b; border-radius: 6px; padding: 10px; margin-bottom: 12px; }
+  #refPanel input[type=range] { width: 100%; }
+  #refValue { font: 600 28px ui-monospace, monospace; }
+  #refStates button { font-size: 16px; margin: 4px; min-width: 4em; }
 </style>
 </head>
 <body>
 <h1>CAN Lab</h1>
 
 <div id="prompt" role="status" aria-live="assertive"></div>
+
+<section id="refPanel" hidden aria-label="Reference input">
+  <div><strong id="refTitle">Reference</strong> <span id="refPrompt"></span></div>
+  <div id="refSweep" hidden>
+    <div id="refValue">0</div>
+    <input id="refSlider" type="range" step="any" aria-label="reference value">
+    <small>Track the real value continuously with the slider (keyboard arrows work too).</small>
+  </div>
+  <div id="refHolds" hidden>
+    <div id="refStates"></div>
+    <label>value <input id="refHoldValue" type="number" step="any"></label>
+    <button id="refTag">Tag held value</button>
+    <small>Settle at the value, wait about a second, then tag it.</small>
+  </div>
+  <div id="refEvents" hidden>
+    <button id="refEvent" style="font-size:20px">Event now</button>
+    <small>Press at the moment of each action.</small>
+  </div>
+  <div id="refCount"></div>
+</section>
 
 <fieldset>
   <legend>Adapter</legend>
@@ -31,7 +55,9 @@
     <option value="125000">125 kbit/s</option><option value="250000">250 kbit/s</option>
     <option value="500000" selected>500 kbit/s</option><option value="1000000">1 Mbit/s</option>
   </select></label>
-  <label title="Passive sniffing: no ACKs, no transmissions"><input id="listenOnly" type="checkbox" checked> listen-only</label>
+  <label title="Probe bit rates passively before starting"><input id="autoBitrate" type="checkbox"> auto-detect</label>
+  <label title="Passive sniffing: no ACKs, no transmissions. Untick only for OBD2/UDS reads on a parked vehicle or a bench node."><input id="listenOnly" type="checkbox" checked> listen-only</label>
+  <span id="busState"></span>
   <button id="close" disabled>Close</button>
 </fieldset>
 
@@ -59,11 +85,55 @@
 import { Frame, GsUsbDevice } from './gsusb-web/gsusb.js';
 import { SimUsbDevice } from './gsusb-web/simulator.js';
 import { CanLabBridge } from './bridge.js';
+import { detectBitrate } from './bus-tools.js';
 import { simVehicle, startSimVehicle } from './sim-vehicle.js';
 
 const $ = (id) => document.getElementById(id);
 const log = (msg) => { $('log').textContent += `${new Date().toISOString().slice(11, 23)}  ${msg}\n`; $('log').scrollTop = 1e9; };
-let dev, bridge, stopSim, countdown;
+let dev, bridge, stopSim, countdown, sweepTimer, refSent = 0;
+
+function showReferencePanel(ev) {
+  clearInterval(sweepTimer);
+  if (ev.state !== 'started') {
+    $('refPanel').hidden = true;
+    log(`recording ${ev.recording} stopped`);
+    return;
+  }
+  refSent = 0;
+  $('refPanel').hidden = false;
+  $('refTitle').textContent = `Recording "${ev.recording}" (${ev.mode}${ev.unit ? `, ${ev.unit}` : ''}):`;
+  $('refPrompt').textContent = ev.prompt ?? '';
+  for (const id of ['refSweep', 'refHolds', 'refEvents']) $(id).hidden = true;
+  const count = () => { $('refCount').textContent = `${refSent} reference samples sent`; };
+  const send = (kind, value) => { if (bridge?.sendReference(kind, value)) refSent++; count(); };
+  if (ev.mode === 'sweep') {
+    $('refSweep').hidden = false;
+    const s = $('refSlider');
+    s.min = ev.min ?? 0;
+    s.max = ev.max ?? 100;
+    s.value = s.min;
+    const show = () => { $('refValue').textContent = `${Number(s.value).toFixed(1)} ${ev.unit ?? ''}`; };
+    s.oninput = show;
+    show();
+    sweepTimer = setInterval(() => send('value', Number(s.value)), 50);
+  } else if (ev.mode === 'holds') {
+    $('refHolds').hidden = false;
+    $('refStates').replaceChildren(...(ev.states ?? []).map((v) => {
+      const b = document.createElement('button');
+      b.textContent = `${v} ${ev.unit ?? ''}`;
+      b.onclick = () => { send('anchor', v); log(`tagged ${v}`); };
+      return b;
+    }));
+    $('refTag').onclick = () => {
+      const v = Number($('refHoldValue').value);
+      if (Number.isFinite(v)) { send('anchor', v); log(`tagged ${v}`); }
+    };
+  } else if (ev.mode === 'events') {
+    $('refEvents').hidden = false;
+    $('refEvent').onclick = () => { send('event', null); log('event'); };
+  }
+  log(`recording ${ev.recording} started (${ev.mode})`);
+}
 
 function showPrompt(ev) {
   const el = $('prompt');
@@ -86,6 +156,8 @@ function showPrompt(ev) {
 
 function onEvent(ev) {
   if (ev.type === 'capture') showPrompt(ev);
+  else if (ev.type === 'reference_ui') showReferencePanel(ev);
+  else if (ev.type === 'transmit') log(`transmit request: ${ev.frames.map((f) => `${f.id}#${f.data}`).join(' ')}`);
   else if (ev.type === 'dbc') log(`DBC ${ev.state}${ev.signal ? `: ${ev.signal} on ${ev.can_id}` : ''}`);
   else if (ev.type === 'error') log(`bridge error: ${ev.message}`);
 }
@@ -94,8 +166,16 @@ async function bringUp(openPromise, sim) {
   try {
     dev = await openPromise;
     const ch = dev.channels[0];
-    const bitrate = Number($('bitrate').value);
+    let bitrate = Number($('bitrate').value);
     const listenOnly = $('listenOnly').checked;
+    if ($('autoBitrate').checked) {
+      log('probing bit rates (listen-only)...');
+      const r = await detectBitrate(ch, { onProgress: (p) => log(`  ${p.bitrate}: ${p.frames} frames, ${p.errors} errors`) });
+      if (!r.bitrate) throw new Error('no bit rate produced clean traffic: check wiring, termination and ignition');
+      bitrate = r.bitrate;
+      $('bitrate').value = String(bitrate);
+      log(`detected ${bitrate} bit/s`);
+    }
     await ch.setBitrate(bitrate);
     await ch.start({ listenOnly });
     log(`opened ${dev.usb.productName ?? 'adapter'} @ ${bitrate} bit/s, ${listenOnly ? 'listen-only' : 'normal'} mode, hw timestamps ${ch.hwTs ? 'on' : 'off'}`);
@@ -104,11 +184,14 @@ async function bringUp(openPromise, sim) {
     bridge = new CanLabBridge({
       url: wsUrl, bitrate, mode: listenOnly ? 'listen_only' : 'normal', onEvent,
       onStatus: (s) => { $('bridgeStatus').textContent = s; $('bridgeStatus').className = s === 'connected' ? 'ok' : 'bad'; },
+      onBusState: (st) => {
+        $('busState').textContent = `${st.state} (rx ${st.rxerr} / tx ${st.txerr})`;
+        $('busState').className = st.state === 'ERROR_ACTIVE' ? 'ok' : 'bad';
+      },
     });
     bridge.attach(ch, { device: dev.usb.productName });
     bridge.connect();
     if (sim) {
-      stopSim = startSimVehicle(sim, Frame);
       $('simControls').hidden = false;
     }
     $('close').disabled = false;
@@ -121,9 +204,15 @@ $('connect').onclick = () => {
   if (!navigator.usb) return log('WebUSB not available: use a Chromium-based browser over https or localhost');
   bringUp(GsUsbDevice.request());
 };
-$('simulate').onclick = () => { const sim = new SimUsbDevice(); bringUp(GsUsbDevice.open(sim), sim); };
+$('simulate').onclick = () => {
+  const sim = new SimUsbDevice();
+  // the simulated car drives the bus at 500 kbit/s (try auto-detect, or a wrong rate)
+  stopSim = startSimVehicle(sim, Frame, { bitrate: 500000 });
+  bringUp(GsUsbDevice.open(sim), sim);
+};
 $('close').onclick = async () => {
   stopSim?.();
+  clearInterval(sweepTimer);
   bridge?.close();
   await dev?.close();
   $('simControls').hidden = true;

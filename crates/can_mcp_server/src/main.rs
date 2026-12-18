@@ -1,5 +1,6 @@
 mod http;
 mod mcp;
+mod re_tools;
 mod sim;
 mod state;
 mod tools;
