@@ -1,0 +1,20 @@
+VERSION ""
+
+
+NS_ :
+	CM_
+
+BS_:
+
+BU_: Vector__XXX
+
+BO_ 416 MSG_1A0: 8 Vector__XXX
+ SG_ BrakePedalPressed : 12|1@1+ (1,0) [0|1] "" Vector__XXX
+ SG_ BrakePressureRaw : 16|8@1+ (1,0) [0|255] "" Vector__XXX
+
+BO_ 501 MSG_1F5: 8 Vector__XXX
+ SG_ VehicleSpeed : 0|16@1+ (0.01,0) [0|655.35] "km/h" Vector__XXX
+
+CM_ SG_ 416 BrakePedalPressed "capture_action_diff brake_pedal (hardware bench)";
+CM_ SG_ 416 BrakePressureRaw "capture_action_diff brake_pedal (hardware bench); scale unknown";
+CM_ SG_ 501 VehicleSpeed "fit_signal on 'bench-drive' (R2 0.99746, rmse 2.497)";
