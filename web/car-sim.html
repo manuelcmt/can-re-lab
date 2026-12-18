@@ -50,7 +50,7 @@ two-node bench the lab adapter must ACK). Both ends need 120&nbsp;&Omega; termin
 
 <script type="module">
 import { GsUsbDevice, Frame } from './gsusb-web/gsusb.js';
-import { simVehicle, startCarOnChannel } from './sim-vehicle.js';
+import { simVehicle, startCarOnChannel, steadyInterval } from './sim-vehicle.js';
 
 const $ = (id) => document.getElementById(id);
 const log = (m) => { $('log').textContent += `${new Date().toISOString().slice(11, 23)}  ${m}\n`; $('log').scrollTop = 1e9; };
@@ -92,7 +92,8 @@ $('connect').onclick = async () => {
 
 $('close').onclick = async () => {
   clearInterval(ui);
-  clearInterval(autoTimer);
+  autoTimer?.();
+  autoTimer = null;
   car?.stop();
   await dev?.close().catch(() => {});
   $('controls').disabled = true;
@@ -114,7 +115,7 @@ $('left').onchange = () => { simVehicle.leftBlinker = $('left').checked; };
 $('right').onchange = () => { simVehicle.rightBlinker = $('right').checked; };
 $('auto').onclick = () => {
   if (autoTimer) {
-    clearInterval(autoTimer);
+    autoTimer();
     autoTimer = null;
     simVehicle.throttle = 0;
     simVehicle.brake = false;
@@ -123,7 +124,7 @@ $('auto').onclick = () => {
   }
   const profile = [[70, false, 6], [20, false, 4], [95, false, 5], [0, true, 5], [0, false, 3]];
   let i = 0, left = 0;
-  autoTimer = setInterval(() => {
+  autoTimer = steadyInterval(() => {
     if (left <= 0) {
       const [t, b, s] = profile[i++ % profile.length];
       Object.assign(simVehicle, { throttle: t, brake: b });

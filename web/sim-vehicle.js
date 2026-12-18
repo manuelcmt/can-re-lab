@@ -14,6 +14,22 @@
 export const simVehicle = { brake: false, throttle: 0, steering: 0, leftBlinker: false, rightBlinker: false, speed: 0, rpm: 800 };
 export const SIM_VIN = '1HGCM82633A004352';
 
+/** setInterval that keeps its rate in a hidden browser tab (Chrome clamps page timers in background
+ * tabs to 1 Hz; a dedicated worker's timers are not clamped). Falls back to setInterval (Node). */
+export function steadyInterval(fn, ms) {
+  if (typeof Worker === 'undefined' || typeof Blob === 'undefined' || typeof URL?.createObjectURL !== 'function') {
+    const t = setInterval(fn, ms);
+    return () => clearInterval(t);
+  }
+  const url = URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${ms});`], { type: 'text/javascript' }));
+  const w = new Worker(url);
+  w.onmessage = fn;
+  return () => {
+    w.terminate();
+    URL.revokeObjectURL(url);
+  };
+}
+
 /** Vehicle model + engine ECU. `emit(frame)` puts a frame on the bus; feed received diagnostic
  * requests to `handleRequest(frame)`. */
 function createVehicle(Frame, emit, { tickMs = 10, rateOk = () => true, emitError = null } = {}) {
@@ -51,7 +67,7 @@ function createVehicle(Frame, emit, { tickMs = 10, rateOk = () => true, emitErro
     }],
   ];
   let lastErr = 0;
-  const timer = setInterval(() => {
+  const stopTimer = steadyInterval(() => {
     const now = performance.now();
     simVehicle.rpm += (800 + simVehicle.throttle * 45 - simVehicle.rpm) * 0.05;
     const accel = (simVehicle.throttle * 1.6 - simVehicle.speed) * 0.008 - (simVehicle.brake ? 0.16 : 0);
@@ -71,7 +87,7 @@ function createVehicle(Frame, emit, { tickMs = 10, rateOk = () => true, emitErro
       emit(Frame.standard(id, build(counters[id])));
     }
   }, tickMs);
-  return { stop: () => clearInterval(timer), handleRequest: ecu(Frame, emit) };
+  return { stop: stopTimer, handleRequest: ecu(Frame, emit) };
 }
 
 export function startSimVehicle(sim, Frame, { channel = 0, tickMs = 10, bitrate = null, ecu = true } = {}) {
