@@ -4,19 +4,24 @@
 // all lags comes out in one pass. float32 only (WGSL has no f64): values are normalised by 2^length
 // and shifted by their first sample before summing, which is enough to rank; the top fields are
 // re-checked exactly in float64 by live-rank-core.js `recheck`.
-// Output per field: vec2(r, lag index), the same layout as live-rank-core.js `scoreCpu`.
+// Behaviour matching: the reference rows are value, d/dt and d2/dt2 per lag (3L rows; the
+// derivative rows are the effective references D^T dyc, see live-rank-core.js derivRefs), so one
+// pass is the matrix product fields x (3 features * lags); each thread also keeps the variance of
+// its own k-step differences with a small ring buffer.
+// Output per field: vec2(combined score, lag index), the same layout as live-rank-core.js `scoreCpu`.
 
-export const MAX_LAGS = 64;
+export const MAX_LAGS = 32;
+const RING = 16; // ring buffer for the field's k-step differences: k <= 7
 const WG = 64;
 
 const SHADER = /* wgsl */ `
-struct Params { n: u32, lags: u32, fields: u32, pad: u32 }
+struct Params { n: u32, lags: u32, fields: u32, k: u32, w0: f32, w1: f32, w2: f32, pad: f32 }
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read> words: array<u32>;
 @group(0) @binding(2) var<storage, read> idInfo: array<vec2<u32>>;   // (word base, words per row)
 @group(0) @binding(3) var<storage, read> fields: array<vec4<u32>>;   // (id, start bit, length, flags)
-@group(0) @binding(4) var<storage, read> yc: array<f32>;             // lags * n, centred reference
-@group(0) @binding(5) var<storage, read> vary: array<f32>;           // per lag: sum yc^2
+@group(0) @binding(4) var<storage, read> yc: array<f32>;             // 3 * lags * n: value rows, then d/dt and d2/dt2 effective references
+@group(0) @binding(5) var<storage, read> vary: array<f32>;           // 3 * lags: sum of squares of each reference row (feature)
 @group(0) @binding(6) var<storage, read_write> out: array<vec2<f32>>;
 
 fn bit_at(base: u32, p: u32) -> u32 {
@@ -35,10 +40,18 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let is_signed = (fd.w & 2u) == 2u;
   let scale = 1.0 / exp2(f32(len));
 
-  var sxy: array<f32, ${MAX_LAGS}>;
-  for (var l = 0u; l < P.lags; l++) { sxy[l] = 0.0; }
+  var sxy: array<f32, ${3 * MAX_LAGS}>;
+  let rows = 3u * P.lags;
+  for (var l = 0u; l < rows; l++) { sxy[l] = 0.0; }
+  var ring: array<f32, ${RING}>;
+  let k = P.k;
+  let R = 2u * k + 1u;
   var sx = 0.0;
   var sxx = 0.0;
+  var s1 = 0.0;
+  var q1 = 0.0;
+  var s2 = 0.0;
+  var q2 = 0.0;
   var x0 = 0.0;
   for (var i = 0u; i < P.n; i++) {
     let base = info.x + i * info.y;
@@ -60,18 +73,38 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     x = x - x0;
     sx += x;
     sxx += x * x;
-    for (var l = 0u; l < P.lags; l++) { sxy[l] += x * yc[l * P.n + i]; }
+    ring[i % R] = x;
+    if (i >= 2u * k) {
+      let xm = ring[(i - 2u * k) % R];
+      let xc = ring[(i - k) % R];
+      let d1 = x - xm;
+      let d2 = x - 2.0 * xc + xm;
+      s1 += d1; q1 += d1 * d1; s2 += d2; q2 += d2 * d2;
+    }
+    for (var l = 0u; l < rows; l++) { sxy[l] += x * yc[l * P.n + i]; }
   }
   let n = f32(P.n);
-  let vx = sxx - sx * sx / n;
+  let m = f32(max(P.n, 2u * k + 2u) - 2u * k);
+  let vf = vec3<f32>(sxx - sx * sx / n, max(0.0, q1 - s1 * s1 / m), max(0.0, q2 - s2 * s2 / m));
+  let wsum = P.w0 + P.w1 + P.w2;
   var best = 0.0;
   var bestL = 0u;
-  if (vx > 0.0) {
+  if (vf.x > 0.0) {
     for (var l = 0u; l < P.lags; l++) {
-      let vy = vary[l];
-      if (vy <= 0.0) { continue; }
-      let r = sxy[l] / sqrt(vx * vy);
-      if (abs(r) > abs(best) + 1e-6) { best = r; bestL = l; }
+      if (vary[l] <= 0.0) { continue; }
+      var r = vec3<f32>(0.0, 0.0, 0.0);
+      for (var c = 0u; c < 3u; c++) {
+        let vy = vary[c * P.lags + l];
+        if (vy > 0.0 && vf[c] > 0.0) { r[c] = sxy[c * P.lags + l] / sqrt(vf[c] * vy); }
+      }
+      // combineScore: a derivative term counts only when it agrees in sign with the values
+      var sg = sign(r.x);
+      if (sg == 0.0) { sg = sign(r.y); }
+      var sc = P.w0 * r.x * r.x;
+      if (r.y * sg > 0.0) { sc += P.w1 * r.y * r.y; }
+      if (r.z * sg > 0.0) { sc += P.w2 * r.z * r.z; }
+      let score = sg * sqrt(sc / wsum);
+      if (abs(score) > abs(best) + 1e-6) { best = score; bestL = l; }
     }
   }
   out[f] = vec2<f32>(best, f32(bestL));
@@ -107,7 +140,7 @@ export class GpuScorer {
     const module = device.createShaderModule({ code: SHADER });
     this.pipeline = device.createComputePipeline({ layout: 'auto', compute: { module, entryPoint: 'main' } });
     this.bufs = {};
-    this.params = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    this.params = device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
   }
 
   #buf(name, bytes, usage) {
@@ -138,6 +171,7 @@ export class GpuScorer {
   async #score(snap, fields, F) {
     if (this.lost) throw new Error('WebGPU device lost');
     if (snap.L > MAX_LAGS) throw new Error(`at most ${MAX_LAGS} lags`);
+    if (2 * snap.derivK + 1 > RING) throw new Error(`derivK at most ${(RING - 1) >> 1}`);
     const dev = this.device;
     let total = 0;
     const info = new Uint32Array(snap.ids.length * 2);
@@ -149,12 +183,15 @@ export class GpuScorer {
     const words = new Uint32Array(Math.max(total, 4));
     snap.ids.forEach((id, k) => words.set(id.words, info[k * 2]));
 
-    dev.queue.writeBuffer(this.params, 0, Uint32Array.of(snap.N, snap.L, F, 0));
+    const params = new ArrayBuffer(32);
+    new Uint32Array(params, 0, 4).set([snap.N, snap.L, F, snap.derivK]);
+    new Float32Array(params, 16, 4).set([...snap.weights, 0]);
+    dev.queue.writeBuffer(this.params, 0, params);
     const bWords = this.#upload('words', words);
     const bInfo = this.#upload('info', info.length ? info : new Uint32Array(4));
     const bFields = this.#upload('fields', fields.subarray(0, F * 4));
     const bYc = this.#upload('yc', snap.yc);
-    const bVary = this.#upload('vary', Float32Array.from(snap.vary));
+    const bVary = this.#upload('vary', Float32Array.from(snap.fvar));
     const outBytes = F * 8;
     const bOut = this.#buf('out', outBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
     const bRead = this.#buf('read', outBytes, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);

@@ -92,3 +92,51 @@ test('counter bits never enter a field', () => {
     assert.ok(pos.every((p) => p > 3), `field ${fields[f * 4 + 1]}|${fields[f * 4 + 2]} contains counter bits`);
   }
 });
+
+test('behaviour matching: moves (d/dt) beat a drift that only shares the trend', () => {
+  // a follow pattern: the plan has approximate values ("a little left"); the real control reaches
+  // other values, 0.8 s later. A decoy (a temperature) rises steadily: same trend, no moves.
+  const truth = [0, 5, -3, 10, 6, 18, 12, 25, 20, 32, 28, 40];
+  const plan = [0, 8, -6, 7, 9, 14, 15, 30, 16, 36, 22, 45];
+  const seg = 2.5;
+  const at = (vals, t) => {
+    const k = Math.min(vals.length - 1, Math.floor(t / seg));
+    const f = Math.min(1, (t - k * seg) / 0.8);
+    return k === 0 ? vals[0] : vals[k - 1] + (vals[k] - vals[k - 1]) * (0.5 - 0.5 * Math.cos(Math.PI * f));
+  };
+  const run = () => {
+    const buf = new RollingBuffer();
+    for (let i = 0; i < 3000; i++) {
+      const ts = i * 0.01;
+      const st = Math.round(at(truth, Math.max(0, ts - 0.8)) * 10) & 0xffff;
+      buf.pushFrame(ts, 0x2e4, 0, Uint8Array.of(st & 0xff, st >> 8, 0, 0, 0, 0, 0, 0));
+      buf.pushFrame(ts, 0x300, 0, Uint8Array.of(40 + Math.floor(ts * 1.4), 0, 0, 0)); // coolant: +1 every 0.7 s
+      if (i % 5 === 0) buf.pushReference(ts, at(plan, ts));
+    }
+    return buf;
+  };
+  const bestPerId = (buf, featWeights) => {
+    const snap = buildSnapshot(buf, featWeights ? { featWeights } : {});
+    const { fields, F } = enumerateFields(snap);
+    const sc = scoreCpu(snap, fields, F);
+    const best = {};
+    for (let f = 0; f < F; f++) {
+      const id = snap.ids[fields[f * 4]].label;
+      if (Math.abs(sc[f * 2]) > Math.abs(best[id] ?? 0)) best[id] = sc[f * 2];
+    }
+    return best;
+  };
+  const buf = run();
+  const r = rankCpu(buf);
+  assert.ok(!r.error, r.error);
+  const st = r.ranked[0];
+  assert.equal(st.id, '0x2E4');
+  assert.ok(st.d1r > 0.8, `steering moves r ${st.d1r}`);
+  assert.ok(Math.abs(st.lag_s + 0.8) <= 0.2, `lag ${st.lag_s}`);
+  const moves = bestPerId(buf);
+  const values = bestPerId(buf, [1, 0, 0]);
+  const margin = (b) => Math.abs(b['0x2E4']) - Math.abs(b['0x300']);
+  console.log(`values only: steering ${values['0x2E4'].toFixed(3)} vs drift ${values['0x300'].toFixed(3)}; with moves: ${moves['0x2E4'].toFixed(3)} vs ${moves['0x300'].toFixed(3)}`);
+  assert.ok(margin(values) < 0.12, 'the drift is a close competitor on values alone');
+  assert.ok(margin(moves) > 0.2, 'the moves separate them');
+});

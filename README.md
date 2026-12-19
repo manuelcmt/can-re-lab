@@ -124,6 +124,18 @@ value a person can actually read (`known: true`: centre 0, quarter/half turns, a
 `fit_signal(..., ref_window_s=1.5)` calibrates on them and limits like "lock" stay ordinal. The recording stops by itself
 after the last step. The live ranking meanwhile uses back-filled ramps for the moves.
 
+**Follow mode** (`start_recording(reference="follow", visual="steering", steps=[...])`, the real-car mode): the user
+centres the wheels and presses Ready, then follows a virtual steering wheel through the script; each position is held
+4 s and only the settled part (after 1.5 s) is measured, as a landmark step, with gaps for the moves.
+
+**Behaviour matching** (live ranking): every field is correlated with the reference's values, its moves (k-step first
+difference, d/dt over 0.25 s) and their starts/stops (second difference). The differences are linear filters D, so
+`sum (Dx)(Dy) = sum x (D^T Dy)`: the GPU correlates every field with 3 features x 31 lags in one matrix pass. Score
+`sign(r) * sqrt(0.5 r0^2 + 0.35 r1^2 + 0.15 r2^2)` (a derivative term counts only when it agrees in sign). A field
+that only shares the trend (a warming coolant temperature) no longer competes with one that moves when the control
+moves. The table shows the combined score, R² and "moves r". `node scripts/gpu_check.mjs` checks the shader against
+the CPU scorer.
+
 **Scale interpretations** (`propose_scales(recording, can_id, start_bit, length, ..., quantity?, show?)`): in a real car
 only the rest states are exactly known, so instead of one fitted number (0.0833, offset -0.33) the assistant proposes
 the typical OEM factors, the offset from the rest landmark, and what each landmark of the steps run would read (e.g.

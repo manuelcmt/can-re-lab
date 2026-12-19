@@ -110,7 +110,7 @@
     its field live with a provisional scale; the orange mark is your slider or the guided target. Press <b>This one</b> on the gauge that follows the real value.</small>
   <div id="gaugeHint" role="status"></div>
   <div id="gauges"></div>
-  <table id="liveTable"><thead><tr><th>ID</th><th>bits</th><th>order</th><th>R²</th><th>Spearman</th><th>lag s</th><th>factor</th><th>offset</th></tr></thead><tbody></tbody></table>
+  <table id="liveTable"><thead><tr><th>ID</th><th>bits</th><th>order</th><th title="combined: values, moves and their starts/stops">score</th><th>R²</th><th title="correlation of the moves (d/dt): when and which way it changes">moves r</th><th>Spearman</th><th>lag s</th><th>factor</th><th>offset</th></tr></thead><tbody></tbody></table>
 </section>
 
 <fieldset>
@@ -279,7 +279,7 @@ function fillCard(card, lead) {
 function renderTable() {
   $('liveTable').tBodies[0].replaceChildren(...live.ranked.map((c) => {
     const tr = document.createElement('tr');
-    for (const v of [c.id, bitsLabel(c), `${c.byte_order === 'big_endian' ? 'BE' : 'LE'} ${c.is_signed ? 's' : 'u'}`, c.r2.toFixed(3), c.spearman.toFixed(3),
+    for (const v of [c.id, bitsLabel(c), `${c.byte_order === 'big_endian' ? 'BE' : 'LE'} ${c.is_signed ? 's' : 'u'}`, Math.abs(c.score).toFixed(3), c.r2.toFixed(3), c.d1r.toFixed(3), c.spearman.toFixed(3),
       c.lag_s.toFixed(1), c.factor.toPrecision(4), c.offset.toPrecision(4)]) {
       const td = document.createElement('td');
       td.textContent = v;

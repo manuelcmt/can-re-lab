@@ -20,7 +20,76 @@ export const DEFAULTS = Object.freeze({
   recheck: 50,
   minR2: 0.05, // below this a field does not follow the slider at all: not reported // exact float64 re-check of this many GPU/CPU-ranked fields
   top: 8,
+  // behaviour matching: besides the values, the moves (d/dt) and their starts and stops (d2/dt2) of
+  // every field are correlated with the reference's, over derivK grid steps (0.25 s at 20 Hz);
+  // the score is sign(r) * sqrt(w0 r0^2 + w1 r1^2 + w2 r2^2) / sqrt(sum w), a derivative term counting
+  // only when it agrees in sign with the values. An approximate reference (a person's estimate,
+  // a follow pattern) is off in value but right in when and which way it moves.
+  derivK: 5,
+  featWeights: [0.5, 0.35, 0.15],
 });
+
+/** Combined score of the value, d/dt and d2/dt2 correlations at one lag (see DEFAULTS). */
+export function combineScore(r0, r1, r2, w = DEFAULTS.featWeights) {
+  const sg = r0 !== 0 ? Math.sign(r0) : Math.sign(r1);
+  let s = w[0] * r0 * r0;
+  if (r1 * sg > 0) s += w[1] * r1 * r1;
+  if (r2 * sg > 0) s += w[2] * r2 * r2;
+  return sg * Math.sqrt(s / (w[0] + w[1] + w[2]));
+}
+
+/**
+ * The derivative features as effective references: the k-step first difference D1 x_i =
+ * x[i+k] - x[i-k] and second difference D2 x_i = x[i+k] - 2x[i] + x[i-k] are linear in x, so
+ * sum_i (D x)_i * dyc_i = sum_j x_j * (D^T dyc)_j: correlating every field with every lagged
+ * derivative is one more matrix product with z = D^T dyc (fields x (3 features * lags)).
+ * Returns { z (2*L*N), varz (2*L) }: z rows for d1 then d2, varz = sum dyc^2 over the valid range.
+ */
+export function derivRefs(yc64, L, N, k) {
+  const z = new Float64Array(2 * L * N);
+  const varz = new Float64Array(2 * L);
+  if (N <= 2 * k + 2) return { z, varz };
+  const dy = new Float64Array(N);
+  for (let ord = 0; ord < 2; ord++) {
+    for (let l = 0; l < L; l++) {
+      const y = yc64.subarray(l * N, (l + 1) * N);
+      dy.fill(0);
+      let m = 0;
+      for (let i = k; i < N - k; i++) {
+        dy[i] = ord === 0 ? y[i + k] - y[i - k] : y[i + k] - 2 * y[i] + y[i - k];
+        m += dy[i];
+      }
+      m /= N - 2 * k;
+      let v = 0;
+      for (let i = k; i < N - k; i++) {
+        dy[i] -= m;
+        v += dy[i] * dy[i];
+      }
+      varz[ord * L + l] = v;
+      const row = z.subarray((ord * L + l) * N, (ord * L + l + 1) * N);
+      for (let j = 0; j < N; j++) {
+        const a = j - k >= k && j - k < N - k ? dy[j - k] : 0;
+        const b = j + k >= k && j + k < N - k ? dy[j + k] : 0;
+        row[j] = ord === 0 ? a - b : a - 2 * dy[j] + b;
+      }
+    }
+  }
+  return { z, varz };
+}
+
+/** Variances (sum of squares around the mean) of a series' k-step first and second differences. */
+export function derivVariances(x, k) {
+  const N = x.length;
+  const M = N - 2 * k;
+  if (M < 2) return [0, 0];
+  let s1 = 0, q1 = 0, s2 = 0, q2 = 0;
+  for (let i = k; i < N - k; i++) {
+    const d1 = x[i + k] - x[i - k];
+    const d2 = x[i + k] - 2 * x[i] + x[i - k];
+    s1 += d1; q1 += d1 * d1; s2 += d2; q2 += d2 * d2;
+  }
+  return [Math.max(0, q1 - (s1 * s1) / M), Math.max(0, q2 - (s2 * s2) / M)];
+}
 
 const EFF_FLAG = 0x80000000;
 
@@ -200,7 +269,16 @@ export function buildSnapshot(buf, opts = {}) {
     if (!any) continue;
     ids.push({ label: s.label, key: s.key, words, W, width, changed, counter, latest: s.rows[s.rows.length - 1] });
   }
-  return { N, grid, lags, L, yc64, yc: Float32Array.from(yc64), vary, refMeans, ids, now };
+  // value rows, then the d/dt and d2/dt2 effective references (see derivRefs): 3L rows of N
+  const k = Math.max(1, Math.round(o.derivK));
+  const { z, varz } = derivRefs(yc64, L, N, k);
+  const feats = new Float64Array(3 * L * N);
+  feats.set(yc64, 0);
+  feats.set(z, L * N);
+  const fvar = new Float64Array(3 * L);
+  fvar.set(vary, 0);
+  fvar.set(varz, L);
+  return { N, grid, lags, L, yc64, yc: Float32Array.from(feats), feats, fvar, derivK: k, weights: o.featWeights, vary, refMeans, ids, now };
 }
 
 /** Bit positions MSB first (value significance descending), or null if the field does not fit. */
@@ -322,7 +400,7 @@ export function fieldSeries(snap, fields, f, out = new Float64Array(snap.N)) {
 /** Same scoring as the shader, in float64: best |Pearson r| over the lags per field.
  * Returns Float32Array(F*2): [r, lagIndex]. */
 export function scoreCpu(snap, fields, F) {
-  const { N, L, yc64, vary } = snap;
+  const { N, L, feats, fvar, derivK, weights } = snap;
   const out = new Float32Array(F * 2);
   const x = new Float64Array(N);
   for (let f = 0; f < F; f++) {
@@ -335,17 +413,25 @@ export function scoreCpu(snap, fields, F) {
       x[i] -= m;
       vx += x[i] * x[i];
     }
+    const [v1, v2] = derivVariances(x, derivK);
     let best = 0;
     let bestL = 0;
     if (vx > 0) {
       for (let l = 0; l < L; l++) {
-        if (!(vary[l] > 0)) continue;
-        let d = 0;
-        const off = l * N;
-        for (let i = 0; i < N; i++) d += x[i] * yc64[off + i];
-        const r = d / Math.sqrt(vx * vary[l]);
-        if (Math.abs(r) > Math.abs(best) + 1e-9) {
-          best = r;
+        if (!(fvar[l] > 0)) continue;
+        const r = [0, 0, 0];
+        const vf = [vx, v1, v2];
+        for (let c = 0; c < 3; c++) {
+          const vy = fvar[c * L + l];
+          if (!(vy > 0) || !(vf[c] > 0)) continue;
+          const off = (c * L + l) * N;
+          let d = 0;
+          for (let i = 0; i < N; i++) d += x[i] * feats[off + i];
+          r[c] = d / Math.sqrt(vf[c] * vy);
+        }
+        const sc = combineScore(r[0], r[1], r[2], weights);
+        if (Math.abs(sc) > Math.abs(best) + 1e-9) {
+          best = sc;
           bestL = l;
         }
       }
@@ -411,7 +497,7 @@ function completions(id, startBit, length, bigEndian) {
 function exactCandidate(snap, id, idIndex, startBit, length, bigEndian, signed, lagHint) {
   const pos = positionsMsbFirst(startBit, length, bigEndian, id.width);
   if (!pos) return null;
-  const { N, L, yc64, vary, lags } = snap;
+  const { N, L, yc64, vary, lags, feats, fvar, derivK, weights } = snap;
   const x = new Float64Array(N);
   for (let i = 0; i < N; i++) x[i] = fieldValue(id.words, id.W, i, pos, signed);
   let mx = 0;
@@ -420,15 +506,27 @@ function exactCandidate(snap, id, idIndex, startBit, length, bigEndian, signed, 
   let vx = 0;
   for (let i = 0; i < N; i++) vx += (x[i] - mx) ** 2;
   if (!(vx > 0)) return null;
+  const xc = x.map((v) => v - mx);
+  const [v1, v2] = derivVariances(xc, derivK);
+  const vf = [vx, v1, v2];
   let best = 0;
+  let bestR = [0, 0, 0];
   let bestL = lagHint;
   for (let l = 0; l < L; l++) {
     if (!(vary[l] > 0)) continue;
-    let d = 0;
-    for (let i = 0; i < N; i++) d += (x[i] - mx) * yc64[l * N + i];
-    const r = d / Math.sqrt(vx * vary[l]);
-    if (Math.abs(r) > Math.abs(best) + 1e-12) {
-      best = r;
+    const r = [0, 0, 0];
+    for (let c = 0; c < 3; c++) {
+      const vy = fvar[c * L + l];
+      if (!(vy > 0) || !(vf[c] > 0)) continue;
+      let d = 0;
+      const off = (c * L + l) * N;
+      for (let i = 0; i < N; i++) d += xc[i] * feats[off + i];
+      r[c] = d / Math.sqrt(vf[c] * vy);
+    }
+    const sc = combineScore(r[0], r[1], r[2], weights);
+    if (Math.abs(sc) > Math.abs(best) + 1e-12) {
+      best = sc;
+      bestR = r;
       bestL = l;
     }
   }
@@ -450,8 +548,11 @@ function exactCandidate(snap, id, idIndex, startBit, length, bigEndian, signed, 
     byte_order: bigEndian ? 'big_endian' : 'little_endian',
     is_signed: signed,
     bits: nbits,
-    r: best,
-    r2: best * best,
+    r: bestR[0],
+    r2: bestR[0] * bestR[0],
+    d1r: bestR[1], // correlation of the moves (d/dt) at the chosen lag
+    d2r: bestR[2], // of the starts and stops (d2/dt2)
+    score: best, // combined (see DEFAULTS.featWeights)
     spearman,
     lag_s: lags[bestL],
     lagIndex: bestL,
@@ -494,9 +595,9 @@ export function recheck(snap, fields, F, scores, opts = {}) {
       const w = a && exactCandidate(snap, id, k, a.startBit, a.length, big, signed, c.lagIndex);
       if (w && (side === 'msb' ? Math.abs(w.r2 - c.r2) < 1e-9 : w.r2 > c.r2 + 1e-9)) c = w;
     }
-    if (c.r2 >= o.minR2) cands.push(c);
+    if (c.score * c.score >= o.minR2) cands.push(c);
   }
-  const key = (c) => Math.round(c.r2 * 1000);
+  const key = (c) => Math.round(c.score * c.score * 1000);
   cands.sort((a, b) =>
     key(b) - key(a)
     || isAligned(b) - isAligned(a)
