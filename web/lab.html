@@ -25,6 +25,16 @@
   .guided-value { font: 700 44px ui-monospace, monospace; }
   .guided-next { font: 600 18px system-ui, sans-serif; color: #b45309; min-height: 1.4em; }
   .guided-timeline { width: 100%; height: 100px; border: 1px solid #8884; border-radius: 6px; color: CanvasText; }
+  .steps-count { font: 12px ui-monospace, monospace; opacity: .7; }
+  .steps-say { font: 700 30px system-ui, sans-serif; margin: 4px 0; }
+  .steps-sub { font: 600 16px system-ui, sans-serif; color: #b45309; min-height: 1.3em; }
+  .steps-row { display: flex; gap: 12px; align-items: center; margin: 8px 0; }
+  .steps-ok { font-size: 20px; padding: 8px 18px; }
+  .steps-bar { flex: 1; height: 10px; border-radius: 5px; background: #8883; overflow: hidden; }
+  .steps-bar > div { height: 100%; width: 0; background: #16a34a; }
+  .steps-list { font-size: 13px; margin: 6px 0 0; padding-left: 22px; columns: 2; }
+  .steps-list li.done { opacity: .45; text-decoration: line-through; }
+  .steps-list li.now { font-weight: 700; }
   #livePanel { border: 2px solid #7c3aed; border-radius: 6px; padding: 10px; margin-bottom: 12px; }
   #liveHead { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; }
   #liveBackend { font: 12px ui-monospace, monospace; padding: 1px 6px; border-radius: 4px; background: #7c3aed22; }
@@ -58,6 +68,7 @@
     <small>Track the real value continuously with the slider (keyboard arrows work too).</small>
   </div>
   <div id="refGuided" hidden></div>
+  <div id="refSteps" hidden></div>
   <div id="refHolds" hidden>
     <div id="refStates"></div>
     <label>value <input id="refHoldValue" type="number" step="any"></label>
@@ -131,6 +142,7 @@ import { detectBitrate } from './bus-tools.js';
 import { simVehicle, startSimVehicle } from './sim-vehicle.js';
 import { decodeCandidate } from './live-rank-core.js';
 import { GuidedReference } from './guided-ref.js';
+import { StepsReference } from './steps-ref.js';
 
 const $ = (id) => document.getElementById(id);
 const log = (msg) => { $('log').textContent += `${new Date().toISOString().slice(11, 23)}  ${msg}\n`; $('log').scrollTop = 1e9; };
@@ -144,6 +156,7 @@ const live = {
   cards: new Map(),
   refNow: NaN, // the reference value now (slider or guided target), for the gauges' orange mark
   guided: null,
+  steps: null,
   hover: false, // pointer over the gauges: keep their order so a click lands on the card the user aimed at
   gaugeR2: 0.3, // weaker fields stay in the table but get no gauge
 };
@@ -316,11 +329,43 @@ function stopLive() {
   $('liveStatus').textContent += ' · sweep ended (picks still go to the assistant)';
 }
 
+document.addEventListener('keydown', (e) => {
+  if (e.code !== 'Space' || !live.steps || e.target.closest?.('input, textarea, select, button')) return;
+  e.preventDefault();
+  live.steps.confirm();
+});
+
+/** With "reference drives the car" on the lab's own simulator: a simulated driver who starts each
+ * step after a short reaction, moves the control over ~1.2 s and then confirms. */
+function simDriver(ev, st) {
+  if (!$('simFollow').checked || !stopSim) return null;
+  const steer = ev.visual === 'steering';
+  const get = () => (steer ? simVehicle.steering : st.min + (simVehicle.throttle / 100) * (st.max - st.min));
+  const set = (v) => {
+    if (steer) simVehicle.steering = v;
+    else simVehicle.throttle = Math.max(0, Math.min(100, ((v - st.min) / ((st.max - st.min) || 1)) * 100));
+  };
+  let plan = null;
+  return (now) => {
+    if (st.phase !== 'move') { plan = null; return; }
+    if (!plan || plan.step !== st.i) {
+      const react = 500 + Math.random() * 1000;
+      const dur = 800 + Math.random() * 900;
+      plan = { step: st.i, t0: now + react, t1: now + react + dur, from: get(), to: st.step.value };
+    }
+    if (now < plan.t0) return;
+    const f = Math.min(1, (now - plan.t0) / (plan.t1 - plan.t0));
+    set(plan.from + (plan.to - plan.from) * (0.5 - 0.5 * Math.cos(Math.PI * f)));
+    if (now > plan.t1 + 150 + Math.random() * 300) st.confirm(now);
+  };
+}
+
 function showReferencePanel(ev) {
   clearInterval(sweepTimer);
   stopLive();
   if (ev.state !== 'started') {
     live.guided = null;
+    live.steps = null;
     $('refPanel').hidden = true;
     log(`recording ${ev.recording} stopped`);
     return;
@@ -329,11 +374,39 @@ function showReferencePanel(ev) {
   $('refPanel').hidden = false;
   $('refTitle').textContent = `Recording "${ev.recording}" (${ev.mode}${ev.unit ? `, ${ev.unit}` : ''}):`;
   $('refPrompt').textContent = ev.prompt ?? '';
-  for (const id of ['refSweep', 'refGuided', 'refHolds', 'refEvents']) $(id).hidden = true;
+  for (const id of ['refSweep', 'refGuided', 'refSteps', 'refHolds', 'refEvents']) $(id).hidden = true;
   live.guided = null;
+  live.steps = null;
   const count = () => { $('refCount').textContent = `${refSent} reference samples sent`; };
   const send = (kind, value) => { if (bridge?.sendReference(kind, value)) refSent++; count(); };
-  if (ev.mode === 'guided') {
+  if (ev.mode === 'steps') {
+    $('refSteps').hidden = false;
+    let doneAt = null;
+    const st = new StepsReference($('refSteps'), { steps: ev.steps, min: ev.min ?? 0, max: ev.max ?? 100, unit: ev.unit, visual: ev.visual }, {
+      onSample: (tMs, v, backfill) => {
+        live.refNow = v;
+        if (!backfill && bridge?.sendReferenceAt('value', v, tMs)) refSent++;
+        live.worker.postMessage({ type: 'ref', t: tMs / 1000, v });
+        count();
+      },
+      onGap: (tMs) => { bridge?.sendReferenceAt('value', null, tMs); },
+      onAnchor: (tMs, v, label) => { bridge?.sendReferenceAt('anchor', v, tMs, label); },
+      onDone: () => { doneAt = performance.now(); },
+    });
+    live.steps = st;
+    const driver = simDriver(ev, st);
+    sweepTimer = setInterval(() => {
+      const now = performance.now();
+      st.tick(now);
+      driver?.(now);
+      if (doneAt !== null && now - doneAt > 1500) {
+        doneAt = null;
+        if (bridge?.sendGuidedDone(ev.recording)) log(`steps done: recording ${ev.recording} handed to the assistant`);
+      }
+    }, 50);
+    log(`steps: ${st.steps.map((x) => x.say).join(' → ')}`);
+    startLive(ev);
+  } else if (ev.mode === 'guided') {
     $('refGuided').hidden = false;
     const g = new GuidedReference($('refGuided'), { min: ev.min ?? 0, max: ev.max ?? 100, unit: ev.unit, visual: ev.visual, pattern: ev.pattern });
     live.guided = g;

@@ -210,9 +210,11 @@ pub fn fit_field(
     let mut anchor: Option<(f64, f64)> = None; // (raw_rest, target)
     if !opts.no_anchor {
         if let Some((raw_rest, level)) = rest_cluster(&raw, &refv, opts.anchor) {
+            // auto "rest = 0" only when the reference itself rests at ~0 there (<= 1% of range):
+            // a low plateau the reference puts at, say, 2% is a held value, not the rest state
             let target = opts
                 .anchor
-                .or_else(|| (level.abs() <= 0.05 * range).then_some(0.0));
+                .or_else(|| (level.abs() <= 0.01 * range).then_some(0.0));
             if let Some(target) = target {
                 let current = s * raw_rest + o;
                 let frac = (target - current).abs() / range;
@@ -316,6 +318,25 @@ mod tests {
     use super::*;
     use crate::frame::key_of;
     use crate::re::correlate::tests::synthetic;
+
+    #[test]
+    fn no_rest_anchor_when_the_reference_never_rests() {
+        use crate::re::trace::{RefKind, RefSample};
+        // throttle swept between ~2.5% and 98%, holding ~2.4% for a while: that hold is not "0"
+        let mut t = Trace::new("sweep");
+        let k = key_of(0x204, false, 0);
+        for i in 0..3000u64 {
+            let ts = i as f64 * 0.01;
+            let v = if ts < 6.0 { 2.4 } else { 50.0 + 47.5 * (ts * 0.5).sin() };
+            t.push(i * 10_000, k, &[0, (v * 2.5).round() as u8]);
+            if i % 5 == 0 {
+                t.add_reference(RefSample { t_us: i * 10_000, kind: RefKind::Value, value: v, label: None });
+            }
+        }
+        let f = fit_field(&t, k, &FieldSpec::little(8, 8, false), &FitOptions::default()).unwrap();
+        assert!((f.scale - 0.4).abs() < 0.002, "{f:#?}");
+        assert!(!f.notes.iter().any(|n| n.contains("re-fitted")), "{f:#?}");
+    }
 
     #[test]
     fn anchors_rest_to_zero() {

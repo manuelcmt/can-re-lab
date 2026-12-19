@@ -128,8 +128,10 @@ pub fn add_reference(state: &AppState, v: &Value) -> Result<usize, String> {
         .and_then(RefKind::parse)
         .ok_or("kind must be value, anchor or event")?;
     let value = v.get("value").and_then(Value::as_f64).unwrap_or(f64::NAN);
-    if kind != RefKind::Event && !value.is_finite() {
-        return Err("value must be a number".into());
+    // kind=value with value null is a gap marker: the reference is unknown from here on
+    let gap = kind == RefKind::Value && v.get("value").is_some_and(Value::is_null);
+    if kind != RefKind::Event && !value.is_finite() && !gap {
+        return Err("value must be a number (or null for a gap in a continuous reference)".into());
     }
     let host = state.host_ts_us();
     let mut e = state.engine();

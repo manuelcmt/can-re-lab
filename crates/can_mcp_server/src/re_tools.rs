@@ -24,10 +24,12 @@ pub fn definitions() -> Vec<Value> {
     let ids = json!({"type": "array", "items": {"type": "string"}});
     vec![
         json!({"name": "start_recording", "title": "Start recording",
-        "description": "Starts recording every frame (full payload, all channels) plus a time-aligned reference into a named recording. reference: 'guided' (preferred for continuous signals) animates a target in the lab page (a steering wheel for visual='steering', a bar otherwise) moving through `pattern` and the user follows it on the real control; the plan itself is the reference and the lag search absorbs the reaction time. 'sweep' shows a slider in the lab page (user tracks the real value continuously: identification), 'holds' shows tag buttons for steady known values (calibration / discrete states), 'events' shows an event button (momentary actions), 'none' for OBD2/decoded-signal references or baselines. Tell the user what to do; stop with stop_recording.",
+        "description": "Starts recording every frame (full payload, all channels) plus a time-aligned reference into a named recording. reference: 'steps' (preferred, works in a real car) gives one landmark instruction at a time (e.g. 'turn right to the lock', 'a quarter turn left: spokes vertical'); the user confirms each position (Space / button) and holds it 2 s; the confirmations time-align the reference to what the user actually did, and steps with a readable value (known=true: centre 0, quarter turn 90, a readout) also become anchors for calibration (fit_signal with ref_window_s 1.5). 'guided' animates a target in the lab page (a steering wheel for visual='steering', a bar otherwise) moving through `pattern` and the user follows it on the real control; the plan itself is the reference and the lag search absorbs the reaction time. 'sweep' shows a slider in the lab page (user tracks the real value continuously: identification), 'holds' shows tag buttons for steady known values (calibration / discrete states), 'events' shows an event button (momentary actions), 'none' for OBD2/decoded-signal references or baselines. Tell the user what to do; stop with stop_recording.",
         "inputSchema": {"type": "object", "required": ["name"], "properties": {
             "name": {"type": "string"},
-            "reference": {"type": "string", "enum": ["guided", "sweep", "holds", "events", "none"], "default": "none"},
+            "reference": {"type": "string", "enum": ["steps", "guided", "sweep", "holds", "events", "none"], "default": "none"},
+            "steps": {"type": "array", "description": "steps: the script, in order, each {\"say\": instruction, \"value\": n, \"known\": bool (a value the user can actually read/feel exactly; limits like 'lock' are known=false and only ordinal), \"hold_s\"?: 2}. Default: a landmark script for the visual over min..max (steering with |min|,max >= 180 uses quarter/half turns).",
+                "items": {"type": "object", "required": ["say", "value"], "properties": {"say": {"type": "string"}, "value": {"type": "number"}, "known": {"type": "boolean"}, "hold_s": {"type": "number"}}}},
             "visual": {"type": "string", "enum": ["steering", "pedal", "bar"], "description": "guided: what the page animates. Default bar."},
             "pattern": {"type": "array", "description": "guided: targets in order, each {\"value\": n, \"ramp_s\"?: 1.5, \"hold_s\"?: 2}; the first is the start position (held during a 3 s countdown). Default: a staircase over min..max crossing the middle several times.",
                 "items": {"type": "object", "required": ["value"], "properties": {"value": {"type": "number"}, "ramp_s": {"type": "number"}, "hold_s": {"type": "number"}}}},
@@ -351,8 +353,8 @@ fn start_recording(state: &Arc<AppState>, args: &Value) -> ToolResult {
         .get("reference")
         .and_then(Value::as_str)
         .unwrap_or("none");
-    if !["guided", "sweep", "holds", "events", "none"].contains(&mode) {
-        return Err("reference must be guided, sweep, holds, events or none".into());
+    if !["steps", "guided", "sweep", "holds", "events", "none"].contains(&mode) {
+        return Err("reference must be steps, guided, sweep, holds, events or none".into());
     }
     if state.engine().recording(&name).is_some() {
         return Err(format!(
@@ -362,12 +364,13 @@ fn start_recording(state: &Arc<AppState>, args: &Value) -> ToolResult {
     state.engine().start_recording(&name)?;
     let ui = json!({"type": "reference_ui", "state": "started", "recording": name, "mode": mode,
         "prompt": args.get("prompt"), "unit": args.get("unit"), "min": args.get("min"), "max": args.get("max"), "states": args.get("states"),
-        "visual": args.get("visual"), "pattern": args.get("pattern")});
+        "visual": args.get("visual"), "pattern": args.get("pattern"), "steps": args.get("steps")});
     if mode != "none" {
         state.emit(ui);
     }
     let src = state.source().clone();
     let mut next = match mode {
+        "steps" => "The lab page shows the first instruction: tell the user to do each step on the real control, press Space (or the check button) when there, and hold still for the countdown. The recording stops by itself after the last step. Then: correlate_signal / bitsearch_signal (no ref_window_s: time-aligned continuous reference, lag near 0), and fit_signal with ref_window_s=1.5 to calibrate on the known steps.",
         "guided" => "The lab page animates the target (3 s countdown, then the pattern) with a timeline of the next moves: ask the user to follow it on the real control as closely as they can, the live ranking shows gauges meanwhile. The recording stops by itself 3 s after the pattern ends (list_recordings shows it finished); then get_user_picks / correlate_signal. Calibrate the scale with a holds recording.",
         "sweep" => "The lab page shows a slider: ask the user to start the physical change and track it with the slider continuously (vary it across the whole range, slow and fast). Then stop_recording.",
         "holds" => "The lab page shows hold buttons: ask the user to settle at each known value, wait ~1 s, and click its button. Then stop_recording and analyse with ref_window_s.",

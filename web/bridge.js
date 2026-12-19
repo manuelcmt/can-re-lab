@@ -114,9 +114,15 @@ export class CanLabBridge {
 
   /** Sends a reference sample (kind: 'value' | 'anchor' | 'event') stamped now on the bus clock. */
   sendReference(kind, value, label) {
+    return this.sendReferenceAt(kind, value, performance.now(), label);
+  }
+
+  /** Same, stamped at an earlier page time `atMs` (performance.now() units), e.g. a movement the
+   * user only confirmed afterwards. The server keeps reference samples sorted by time. */
+  sendReferenceAt(kind, value, atMs, label) {
     if (this.ws?.readyState !== WebSocket.OPEN) return false;
-    const now = this.#browserTs();
-    const tBus = this.timestampSource === 'adapter' && this.busOffsetUs !== null ? now - this.busOffsetUs : now;
+    const at = Math.round((atMs - this.t0) * 1000) >>> 0;
+    const tBus = this.timestampSource === 'adapter' && this.busOffsetUs !== null ? at - this.busOffsetUs : at;
     this.ws.send(JSON.stringify({ type: 'reference', kind, value, label, t_bus_us: tBus >>> 0 }));
     return true;
   }

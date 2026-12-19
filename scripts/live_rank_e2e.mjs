@@ -6,7 +6,7 @@
 //   cargo run --release -p can_mcp_server -- --listen 127.0.0.1:8766 &   # a server of its own, no --simulate
 //   python3 -m http.server 8000 --bind 127.0.0.1 -d web &
 //   node scripts/live_rank_e2e.mjs --server http://127.0.0.1:8766 [--page http://127.0.0.1:8000/lab.html]
-//        [--browser microsoft-edge] [--scorer auto|cpu] [--mode sweep|guided]
+//        [--browser microsoft-edge] [--scorer auto|cpu] [--mode sweep|guided|steps]
 //
 // It refuses to run against a server that already has a bridge client or frames (e.g. the bench
 // server with a real adapter): it starts recordings and injects simulator traffic.
@@ -23,7 +23,7 @@ const pageUrl = arg('--page', 'http://127.0.0.1:8000/lab.html');
 const browser = arg('--browser', process.env.BROWSER ?? 'microsoft-edge');
 const server = arg('--server', 'http://127.0.0.1:8765');
 const scorer = arg('--scorer', 'auto');
-const mode = arg('--mode', 'sweep'); // sweep: the script moves the slider (throttle); guided: the page animates a steering pattern and the simulated car follows 0.6 s late
+const mode = arg('--mode', 'sweep'); // sweep: the script moves the slider (throttle); guided: the page animates a steering pattern and the simulated car follows 0.6 s late; steps: landmark steps, a simulated driver confirms each one
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let cleanup = () => {};
 const fail = (msg) => { console.error(`FAIL: ${msg}`); cleanup(); process.exit(1); };
@@ -97,10 +97,23 @@ const backend = await until(`(t => t && t !== '…' && t)(document.getElementByI
 console.log(`scorer: ${backend}`);
 
 const rec = `live-${mode}-${Date.now()}`;
-const expect = mode === 'guided'
+const expect = mode !== 'sweep'
   ? { id: '0x2E4', start_bit: 0, length: 16, signed: true, factor: 0.1, name: 'SteeringAngle' }
   : { id: '0x204', start_bit: 8, length: 8, signed: false, factor: 0.4, name: 'ThrottlePosition' };
-if (mode === 'guided') {
+const STEPS = [
+  { say: 'Centre the wheel', value: 0, known: true },
+  { say: 'Turn RIGHT to the lock', value: 45, known: false },
+  { say: 'Back to the centre', value: 0, known: true },
+  { say: 'Left to -20 on the readout', value: -20, known: true },
+  { say: 'Turn RIGHT to the lock', value: 45, known: false },
+  { say: 'Turn LEFT to the lock', value: -45, known: false },
+  { say: 'Right to +30 on the readout', value: 30, known: true },
+  { say: 'Back to the centre', value: 0, known: true },
+];
+if (mode === 'steps') {
+  await tool('start_recording', { name: rec, reference: 'steps', visual: 'steering', unit: 'deg', min: -45, max: 45, steps: STEPS });
+  await until(`!document.getElementById('refSteps').hidden && !!document.querySelector('#refSteps .steps-say')`, 5000, 'the steps panel');
+} else if (mode === 'guided') {
   await tool('start_recording', { name: rec, reference: 'guided', visual: 'steering', prompt: 'Follow the wheel', unit: 'deg', min: -45, max: 45 });
   await until(`!document.getElementById('refGuided').hidden && !!document.querySelector('#refGuided svg')`, 5000, 'the guided wheel');
 } else {
@@ -132,11 +145,11 @@ const lead = await until(`(() => {
 })()`, 45000, 'a live ranking');
 console.log(`lead gauge: ${lead.tag} | ${lead.sub}`);
 console.log(`status: ${lead.status}`);
-await sleep(mode === 'guided' ? 12000 : 6000); // let the window fill a little more
+await sleep(mode !== 'sweep' ? 12000 : 6000); // let the window fill a little more
 const top = await js(`[...document.querySelectorAll('#liveTable tbody tr')].slice(0, 4).map((r) => [...r.cells].map((c) => c.textContent).join(' '))`);
 console.log('top rows:\n  ' + top.join('\n  '));
 const leadNow = await js(`document.querySelector('#gauges .gauge.lead .tag').textContent`);
-if (mode === 'guided' ? !leadNow.startsWith('0x2E4 ') : !/^0x(204|0C9|1F5) /.test(leadNow)) fail(`the lead gauge is ${leadNow}`);
+if (mode !== 'sweep' ? !leadNow.startsWith('0x2E4 ') : !/^0x(204|0C9|1F5) /.test(leadNow)) fail(`the lead gauge is ${leadNow}`);
 const gaugeVal = await js(`document.querySelector('#gauges .gauge.lead .err').textContent`);
 console.log(`lead gauge vs slider: ${gaugeVal}`);
 
@@ -165,12 +178,12 @@ console.log(`picks after pressing again: ${again.picks.length} (${again.picks.ma
 const p = picks.picks[0];
 console.log(`get_user_picks: ${p.can_id} ${p.start_bit}|${p.length} ${p.byte_order} lag ${p.lag_s} factor ${p.factor?.toFixed(4)} r2 ${p.r2?.toFixed(4)} (recording running: ${p.recording_running})`);
 await js(`window.__sweepStop = true`);
-const g = await js(`document.querySelector('#refGuided .guided-next')?.textContent ?? ''`);
+const g = await js(`(document.querySelector('#refGuided .guided-next') ?? document.querySelector('#refSteps .steps-count'))?.textContent ?? ''`);
 if (g) console.log(`guided panel: ${g}`);
 
 // the assistant's confirmation chain, exactly as get_user_picks proposes it
-if (mode === 'guided') {
-  // the page stops a guided recording by itself 3 s after the pattern ends
+if (mode !== 'sweep') {
+  // the page stops a guided / steps recording by itself 3 s after the pattern ends
   const t0 = Date.now();
   for (;;) {
     const l = await tool('list_recordings');
@@ -182,7 +195,8 @@ if (mode === 'guided') {
 }
 let winner = null;
 for (const step of p.confirm_chain) {
-  if (step.tool === 'stop_recording' && mode === 'guided') continue;
+  if (step.tool === 'stop_recording' && mode !== 'sweep') continue;
+  if (step.tool === 'fit_signal' && mode === 'steps') step.arguments.ref_window_s = 1.5; // calibrate on the known steps
   const a = { ...step.arguments };
   if (step.tool === 'fit_signal' && winner) Object.assign(a, { start_bit: winner.start_bit, length: winner.length, byte_order: winner.byte_order, is_signed: winner.is_signed });
   const r = await tool(step.tool, a);
@@ -191,7 +205,9 @@ for (const step of p.confirm_chain) {
     console.log(`bitsearch_signal: ${winner ? `${winner.start_bit}|${winner.length} ${winner.byte_order} r2 ${winner.r2}` : 'no winner'} ${r.decision ?? ''}`);
   } else if (step.tool === 'fit_signal') {
     console.log(`fit_signal: factor ${r.scale} offset ${r.offset} r2 ${r.r2} registered ${!!r.registered}`);
-    if (Math.abs(Math.abs(r.scale) - expect.factor) > expect.factor * 0.02) fail(`fit factor ${r.scale}, expected ${expect.factor}`);
+    if (Math.abs(Math.abs(r.scale) - expect.factor) > expect.factor * 0.02) {
+      fail(`fit factor ${r.scale}, expected ${expect.factor}: ${JSON.stringify({ fitted_scale: r.fitted_scale, fitted_offset: r.fitted_offset, bias_pct: r.bias_pct, raw_range: r.raw_range, reference_range: r.reference_range, samples: r.samples, notes: r.notes, lag_s: a.lag_s })}`);
+    }
   } else if (step.tool === 'verify_signal') {
     console.log(`verify_signal: ${r.verdict ?? r.status ?? JSON.stringify(r).slice(0, 200)}`);
     if (!/PASS/.test(JSON.stringify(r.verdict ?? r.status ?? r))) fail('verify_signal did not pass');
@@ -203,6 +219,11 @@ if (p.can_id === expect.id && winner && !(winner.start_bit === expect.start_bit 
   fail(`bitsearch winner ${winner.start_bit}|${winner.length} signed=${winner.is_signed}, expected ${expect.start_bit}|${expect.length} signed=${expect.signed}`);
 }
 if (consoleErrors.length) fail(`page errors: ${consoleErrors.join(' | ')}`);
+if (mode === 'steps') {
+  const v = await tool('verify_signal', { recording: rec, signal: expect.name, ref_window_s: 1.5 });
+  console.log(`verify_signal on the known steps (anchors): ${v.verdict} ${(v.anchors ?? []).map((a) => `${a.value}->${a.decoded}`).join(' ')}`);
+  if (v.verdict !== 'PASS') fail('anchor verification failed');
+}
 console.log('PASS');
 cleanup();
 process.exit(0);

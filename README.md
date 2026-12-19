@@ -114,6 +114,15 @@ changed are skipped (they score like a shorter field), which keeps the search ex
   reads it with `get_user_picks` and confirms it with bitsearch/fit/verify on the recording.
 - **Simulator:** tick "slider drives throttle" to try it without a car (the throttle, then rpm and speed follow).
 
+**Landmark steps** (`start_recording(reference="steps", visual, min, max, steps?)`, the mode for a real car): one
+instruction at a time ("turn right to the lock", "a quarter turn left: spokes vertical", "release completely"); the user
+presses Space (or ✓) when the control is there and holds it still for 2 s, then the next step shows. The confirmations
+time-align the reference to what the user actually did: the server receives each hold as continuous values and the
+unobserved move in between as a gap (`"value": null`), so correlate/bitsearch see no reaction-time drift; steps with a
+value a person can actually read (`known: true`: centre 0, quarter/half turns, a readout) also become anchors, so
+`fit_signal(..., ref_window_s=1.5)` calibrates on them and limits like "lock" stay ordinal. The recording stops by itself
+after the last step. The live ranking meanwhile uses back-filled ramps for the moves.
+
 **Guided reference** (`start_recording(reference="guided", visual="steering"|"pedal"|"bar", min, max, pattern?)`): instead of
 a slider, the page animates the target (a steering wheel or a bar) through a pattern of ramps and holds, with the next move
 and a scrolling timeline; the user follows it on the real control and the plan itself is the reference (the lag search
@@ -130,7 +139,7 @@ shows which scorer runs; `web/test/live-rank-gpu.html` compares the shader with 
 
 ## Bridge protocol (`/ws`)
 
-Text messages from the page besides the hello: `reference` (slider/tag/event samples), `bus_state`, `transmit_result`, `pick` (live ranking "This one").
+Text messages from the page besides the hello: `reference` (slider/tag/event/step samples; `"value": null` = gap), `bus_state`, `transmit_result`, `pick` (live ranking "This one"), `guided_done` (a guided/steps run ended: the server stops its recording).
 
 1. Text hello (optional, first): `{"type":"hello","hw_timestamp":true,"timestamp_source":"adapter","bitrate":500000,"mode":"listen_only","device":"CANable 2.0"}` → `{"type":"ready"}`.
 2. Binary messages: one or more concatenated `gs_host_frame`s: classic 20 bytes / CAN-FD 76 bytes, plus 4 with `hw_timestamp` (without it the server timestamps on arrival).
@@ -158,7 +167,7 @@ cargo run -p can_mcp_server -- --simulate & python3 scripts/e2e_re.py [--online]
 (cd web && node --test test/live-rank.test.mjs)                       # live ranking, CPU scorer
 # shader vs CPU scorer + timing: serve web/ and open /test/live-rank-gpu.html
 cargo run --release -p can_mcp_server -- --listen 127.0.0.1:8766 & python3 -m http.server 8000 --bind 127.0.0.1 -d web &
-node scripts/live_rank_e2e.mjs --server http://127.0.0.1:8766 [--scorer cpu]   # headless Chromium: sweep, gauges, "This one", confirm chain
+node scripts/live_rank_e2e.mjs --server http://127.0.0.1:8766 [--scorer cpu] [--mode sweep|guided|steps]   # headless Chromium: gauges, "This one", confirm chain
 ```
 
 The integration tests and `live_rank_e2e.mjs` start recordings and inject simulator traffic: run them against a fresh

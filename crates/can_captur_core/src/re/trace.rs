@@ -240,10 +240,13 @@ impl Trace {
         self.groups().remove(&key)
     }
 
+    /// Times (s) and values of one reference kind. Continuous values keep NaN samples: they mark
+    /// a gap (e.g. the unobserved move between two confirmed landmark steps), which every
+    /// statistic skips.
     pub fn reference_of(&self, kind: RefKind) -> (Vec<f64>, Vec<f64>) {
         self.reference
             .iter()
-            .filter(|r| r.kind == kind && r.value.is_finite())
+            .filter(|r| r.kind == kind && (r.value.is_finite() || kind == RefKind::Value))
             .map(|r| (r.t_us as f64 / 1e6, r.value))
             .unzip()
     }
