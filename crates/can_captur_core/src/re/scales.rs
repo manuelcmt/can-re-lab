@@ -17,8 +17,26 @@ const FACTORS: &[f64] = &[
     0.015625, 0.01, 0.005, 0.0025, 0.002, 0.001,
 ];
 
+type Prior = (&'static str, f64, [f64; 2], [f64; 2]);
+
+/// The priors a quantity name stands for: "steering_angle" is either a steering-wheel or a
+/// road-wheel angle (both are reported by cars), so both readings compete.
+fn priors(quantity: &str) -> Vec<(&'static str, Prior)> {
+    match quantity {
+        "steering_angle" => ["steering_wheel_angle", "road_wheel_angle"].iter().filter_map(|q| prior(q).map(|p| (*q, p))).collect(),
+        q => prior(q).map(|p| vec![(q_static(q), p)]).unwrap_or_default(),
+    }
+}
+
+fn q_static(q: &str) -> &'static str {
+    ["steering_wheel_angle", "road_wheel_angle", "pedal_percent", "vehicle_speed", "engine_rpm", "brake_pressure"]
+        .into_iter()
+        .find(|x| *x == q)
+        .unwrap_or("other")
+}
+
 /// What a quantity's landmarks plausibly read: (unit, rest value, typical |extreme| range, plausible |extreme| range).
-fn prior(quantity: &str) -> Option<(&'static str, f64, [f64; 2], [f64; 2])> {
+fn prior(quantity: &str) -> Option<Prior> {
     Some(match quantity {
         "steering_wheel_angle" => ("deg", 0.0, [420.0, 650.0], [300.0, 900.0]),
         "road_wheel_angle" => ("deg", 0.0, [30.0, 45.0], [20.0, 60.0]),
@@ -39,6 +57,9 @@ pub struct Landmark {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stated: Option<f64>,
     pub known: bool,
+    /// Rough value the script expected ("~ 15" in the step label), for the order check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -53,6 +74,9 @@ pub struct ScaleOption {
     /// Physical range the field can encode.
     pub field_range: [f64; 2],
     pub score: f64,
+    /// Which quantity reading this option stands for (with quantity "steering_angle": steering wheel or road wheel).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_quantity: Option<String>,
     pub why: Vec<String>,
 }
 
@@ -66,6 +90,8 @@ pub struct ScalesReport {
     /// Least-squares factor against the reference, for comparison (None without a usable reference).
     pub fitted_factor: Option<f64>,
     pub options: Vec<ScaleOption>,
+    /// Landmarks on the wrong side of the rest state for the leading option (a misunderstood step?).
+    pub warnings: Vec<String>,
     pub hint: String,
 }
 
@@ -108,10 +134,15 @@ fn landmarks(trace: &Trace, t: &[f64], v: &[f64], hold_s: f64) -> Vec<Landmark> 
         let te = r.t_us as f64 / 1e6;
         let Some(raw) = hold_raw(t, v, te + 0.3, te + hold_s - 0.1) else { continue };
         let stated = label
-            .rsplit_once('=')
+            .rsplit_once(" = ")
             .and_then(|(_, x)| x.trim().parse::<f64>().ok());
+        let expected = label
+            .rsplit_once(" ~ ")
+            .and_then(|(_, x)| x.trim().parse::<f64>().ok())
+            .or(stated);
         let known = anchors.iter().any(|(ta, _)| (ta - te).abs() < 1.0);
-        out.push(Landmark { label: label.split_once('=').map_or(label, |(l, _)| l).trim().to_string(), raw, stated, known });
+        let name = label.split(" = ").next().unwrap_or(label).split(" ~ ").next().unwrap_or(label).trim().to_string();
+        out.push(Landmark { label: name, raw, stated, known, expected });
     }
     if out.is_empty() {
         let mut s = v.to_vec();
@@ -122,9 +153,9 @@ fn landmarks(trace: &Trace, t: &[f64], v: &[f64], hold_s: f64) -> Vec<Landmark> 
             *counts.entry(x.round() as i64).or_default() += 1;
         }
         let mode = counts.iter().max_by_key(|(_, c)| **c).map(|(k, _)| *k as f64).unwrap_or(0.0);
-        out.push(Landmark { label: "low end (1%)".into(), raw: q(0.01), stated: None, known: false });
-        out.push(Landmark { label: "high end (99%)".into(), raw: q(0.99), stated: None, known: false });
-        out.push(Landmark { label: "most common value".into(), raw: mode, stated: None, known: false });
+        out.push(Landmark { label: "low end (1%)".into(), raw: q(0.01), stated: None, known: false, expected: None });
+        out.push(Landmark { label: "high end (99%)".into(), raw: q(0.99), stated: None, known: false, expected: None });
+        out.push(Landmark { label: "most common value".into(), raw: mode, stated: None, known: false, expected: None });
     }
     out
 }
@@ -150,10 +181,10 @@ pub fn propose(
 ) -> Result<ScalesReport, String> {
     let (t, v) = raw_series(trace, key, spec)?;
     let lms = landmarks(trace, &t, &v, 2.0);
-    let pr = quantity.and_then(prior);
-    let unit = unit.map(str::to_string).or_else(|| pr.map(|p| p.0.to_string())).unwrap_or_default();
+    let prs = quantity.map(priors).unwrap_or_default();
+    let unit = unit.map(str::to_string).or_else(|| prs.first().map(|p| p.1 .0.to_string())).unwrap_or_default();
     // the rest landmark: a known step stated at the rest value (centre 0, released 0), else the most common raw
-    let rest_value = pr.map_or(0.0, |p| p.1);
+    let rest_value = prs.first().map_or(0.0, |p| p.1 .1);
     let rest_raw = {
         let r: Vec<f64> = lms.iter().filter(|l| l.known && l.stated == Some(rest_value)).map(|l| l.raw).collect();
         if r.is_empty() {
@@ -171,26 +202,39 @@ pub fn propose(
     for &f in FACTORS {
         for sign in [1.0, -1.0] {
             let factor = f * sign;
-            let offset = nice_offset(rest_value - factor * rest_raw, f);
+            let span = (factor * (hi - lo)).abs();
+            // nobody centres a wheel (or releases a pedal) better than ~1% of its range: a rest
+            // that close to the raw zero means offset 0, not the centring error
+            let raw_off = rest_value - factor * rest_raw;
+            let offset = if (raw_off - rest_value).abs() <= 0.01 * span { rest_value } else { nice_offset(raw_off, f) };
             let read = |raw: f64| factor * raw + offset;
             let readings: Vec<(String, f64)> = lms.iter().map(|l| (l.label.clone(), round_sig(read(l.raw), 4))).collect();
             let seen = [round_sig(read(lo).min(read(hi)), 4), round_sig(read(lo).max(read(hi)), 4)];
             let mut why = vec![];
             // 1. plausibility of the extremes for the quantity
             let extreme = seen[0].abs().max(seen[1].abs());
-            let mut score = match pr {
-                Some((_, _, typical, plausible)) => {
-                    if extreme >= typical[0] && extreme <= typical[1] {
-                        why.push(format!("extremes ±{} {unit} are typical", round_sig(extreme, 3)));
-                        1.0
+            let mut as_quantity = None;
+            let mut score = if prs.is_empty() {
+                0.5
+            } else {
+                let mut best = (0.05, None, None);
+                for (q, (_, _, typical, plausible)) in &prs {
+                    let (sc, w) = if extreme >= typical[0] && extreme <= typical[1] {
+                        (1.0, "typical")
                     } else if extreme >= plausible[0] && extreme <= plausible[1] {
-                        why.push(format!("extremes ±{} {unit} are possible", round_sig(extreme, 3)));
-                        0.55
+                        (0.55, "possible")
                     } else {
-                        0.05
+                        continue;
+                    };
+                    if sc > best.0 {
+                        best = (sc, Some(*q), Some(w));
                     }
                 }
-                None => 0.5,
+                if let (Some(q), Some(w)) = (best.1, best.2) {
+                    as_quantity = Some(q.to_string());
+                    why.push(format!("extremes ±{} {unit} are {w} for a {}", round_sig(extreme, 3), q.replace('_', " ")));
+                }
+                best.0
             };
             // 2. the reference's own scale (a person's estimate or a readout), if any
             if let Some(ff) = fitted_factor.filter(|x| x.is_finite() && *x != 0.0) {
@@ -230,14 +274,44 @@ pub fn propose(
                 seen,
                 field_range: [round_sig(read(fmin).min(read(fmax)), 6), round_sig(read(fmin).max(read(fmax)), 6)],
                 score: round_to(score, 3),
+                as_quantity,
                 why,
             });
         }
     }
     options.sort_by(|a, b| b.score.total_cmp(&a.score));
-    options.truncate(5);
-    let hint = if pr.is_none() {
-        "No quantity given: the options are ranked by the fitted factor only. Pass quantity (steering_wheel_angle, road_wheel_angle, pedal_percent, vehicle_speed, engine_rpm, brake_pressure) for plausibility, and let the user pick the option whose readings make sense.".into()
+    // keep the best option of each quantity reading among the shown ones
+    let mut shown: Vec<ScaleOption> = vec![];
+    for q in prs.iter().map(|p| Some(p.0.to_string())) {
+        if let Some(o) = options.iter().find(|o| o.as_quantity == q) {
+            shown.push(o.clone());
+        }
+    }
+    for o in &options {
+        if shown.len() >= 5 {
+            break;
+        }
+        if !shown.iter().any(|x| x.factor == o.factor && x.offset == o.offset) {
+            shown.push(o.clone());
+        }
+    }
+    shown.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let options = shown;
+    // landmarks on the wrong side of the rest state for the leading option
+    let mut warnings = vec![];
+    if let Some(o) = options.first() {
+        for (l, (_, reading)) in lms.iter().zip(&o.readings) {
+            if let Some(e) = l.expected {
+                let (de, dr) = (e - rest_value, reading - rest_value);
+                let tol = 0.03 * (o.seen[1] - o.seen[0]).abs();
+                if de.abs() > tol && dr.abs() > tol && de.signum() != dr.signum() {
+                    warnings.push(format!("'{}' reads {} {}, on the other side of the rest state than the script expected (~{}): a misunderstood step (e.g. 'a little right' done from the left lock)? Readings are unaffected, but check it.", l.label, round_sig(*reading, 3), o.unit, e));
+                }
+            }
+        }
+    }
+    let hint = if prs.is_empty() {
+        "No quantity given: the options are ranked by the fitted factor only. Pass quantity (steering_angle = either wheel, steering_wheel_angle, road_wheel_angle, pedal_percent, vehicle_speed, engine_rpm, brake_pressure) for plausibility, and let the user pick the option whose readings make sense.".into()
     } else {
         "Show the options to the user (show=true puts them in the lab page) and register the one they pick with register_dbc_signal (factor, offset, unit). A steering angle can be the steering-wheel angle (locks ~±450-600 deg) or a road-wheel angle (~±35 deg): ask which one the car reports if both rank high.".into()
     };
@@ -249,6 +323,7 @@ pub fn propose(
         landmarks: lms,
         fitted_factor: fitted_factor.map(|x| round_sig(x, 4)),
         options,
+        warnings,
         hint,
     })
 }
@@ -298,5 +373,11 @@ mod tests {
         let r = propose(&t, key_of(0x2E4, false, 0), &spec, None, Some("deg"), Some(0.0833)).unwrap();
         assert!([0.1, 0.0625].contains(&r.options[0].factor), "{r:#?}");
         assert!(r.options.iter().any(|o| o.factor == 0.1));
+        // "steering_angle": both readings are offered, each labelled
+        let r = propose(&t, key_of(0x2E4, false, 0), &spec, Some("steering_angle"), None, None).unwrap();
+        let q: Vec<_> = r.options.iter().filter_map(|o| o.as_quantity.as_deref()).collect();
+        assert!(q.contains(&"steering_wheel_angle") && q.contains(&"road_wheel_angle"), "{r:#?}");
+        // a centre held 1 raw off zero still gives offset 0
+        assert!(r.options.iter().all(|o| o.offset == 0.0), "{r:#?}");
     }
 }

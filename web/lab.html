@@ -377,6 +377,7 @@ function simDriver(ev, st) {
 
 function showScaleOptions(ev) {
   $('scalePanel').hidden = false;
+  for (const w of ev.warnings ?? []) log(`check: ${w}`);
   $('scaleTitle').textContent = `${ev.can_id} · ${ev.field}${ev.name ? ` · ${ev.name}` : ''}${ev.quantity ? ` · as ${ev.quantity.replaceAll('_', ' ')}` : ''}`;
   const fmtv = (v) => `${v > 0 ? '+' : ''}${Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1)}`;
   $('scaleCards').replaceChildren(...ev.options.map((o, i) => {
@@ -384,7 +385,7 @@ function showScaleOptions(ev) {
     card.className = `scale-card${i === 0 ? ' best' : ''}`;
     const head = document.createElement('div');
     head.className = 'head';
-    head.textContent = `×${o.factor} ${o.offset ? `${o.offset > 0 ? '+' : '−'} ${Math.abs(o.offset)}` : ''} ${o.unit}`;
+    head.textContent = `×${o.factor} ${o.offset ? `${o.offset > 0 ? '+' : '−'} ${Math.abs(o.offset)}` : ''} ${o.unit}${o.as_quantity ? ` · ${o.as_quantity.replaceAll('_', ' ')}` : ''}`;
     const table = document.createElement('table');
     for (const [label, v] of o.readings) {
       const tr = table.insertRow();

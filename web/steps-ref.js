@@ -94,7 +94,7 @@ export class StepsReference {
     }
     this.onSample(now, s.value);
     if (s.known) this.onAnchor(now + ANCHOR_DELAY_S * 1000, s.value, s.say);
-    this.onMark(now, `step ${this.i + 1}: ${s.say}${s.known ? ` = ${s.value}` : ''}`);
+    this.onMark(now, `step ${this.i + 1}: ${s.say}${s.known ? ` = ${s.value}` : Number.isFinite(s.value) ? ` ~ ${s.value}` : ''}`);
     this.confirms.push({ step: this.i, t: now });
     this.phase = 'hold';
     this.holdEnd = now + s.hold_s * 1000;

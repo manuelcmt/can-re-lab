@@ -79,12 +79,12 @@ pub fn definitions() -> Vec<Value> {
                 "channel": {"type": "integer", "default": 0},
                 "confirm_transmit": {"type": "boolean", "default": false}}}}),
         json!({"name": "propose_scales", "title": "Propose scale interpretations",
-        "description": "For a located field: proposes the typical OEM factors (1, 0.5, 0.25, 0.1, 0.0625, 0.05, 0.01, ...) with the offset that puts the rest landmark (wheel centred, pedal released) at its value, and what every landmark of a steps recording (locks, 'a little left', ...) would read with each. Ranked by how plausible those readings are for `quantity` and how close the factor is to the reference fit. Use it instead of trusting one fitted number when the reference is approximate (a real car has no angle readout). show=true puts the options in the lab page as cards; the user's choice comes back in get_user_picks (kind 'scale').",
+        "description": "For a located field: proposes the typical OEM factors (1, 0.5, 0.25, 0.1, 0.0625, 0.05, 0.01, ...) with the offset that puts the rest landmark (wheel centred, pedal released) at its value, and what every landmark of a steps recording (locks, 'a little left', ...) would read with each. Ranked by how plausible those readings are for `quantity` (steering_angle = steering wheel or road wheel, both offered) and how close the factor is to the reference fit. Use it instead of trusting one fitted number when the reference is approximate (a real car has no angle readout). show=true puts the options in the lab page as cards; the user's choice comes back in get_user_picks (kind 'scale').",
         "inputSchema": {"type": "object", "required": ["recording", "can_id", "start_bit", "length"], "properties": {
             "recording": rec, "can_id": can_id, "start_bit": {"type": "integer"}, "length": {"type": "integer"},
             "byte_order": {"type": "string", "enum": ["little_endian", "big_endian"], "default": "little_endian"},
             "is_signed": {"type": "boolean", "default": false},
-            "quantity": {"type": "string", "enum": ["steering_wheel_angle", "road_wheel_angle", "pedal_percent", "vehicle_speed", "engine_rpm", "brake_pressure", "other"]},
+            "quantity": {"type": "string", "enum": ["steering_angle", "steering_wheel_angle", "road_wheel_angle", "pedal_percent", "vehicle_speed", "engine_rpm", "brake_pressure", "other"]},
             "unit": {"type": "string"}, "name": {"type": "string", "description": "Signal name to register the choice under."},
             "lag_s": lag, "show": {"type": "boolean", "default": false}}}, "annotations": {"readOnlyHint": true}}),
         json!({"name": "get_user_picks", "title": "Fields the user picked live",
@@ -172,7 +172,7 @@ async fn propose_scales(state: &Arc<AppState>, args: &Value) -> ToolResult {
     if opt_bool(args, "show") {
         state.emit(json!({"type": "scale_options", "recording": r.recording, "can_id": r.id, "field": r.field,
             "start_bit": spec.start_bit, "length": spec.length, "byte_order": spec.order_str(), "is_signed": spec.is_signed,
-            "name": args.get("name"), "quantity": r.quantity, "options": r.options, "landmarks": r.landmarks}));
+            "name": args.get("name"), "quantity": r.quantity, "options": r.options, "landmarks": r.landmarks, "warnings": r.warnings}));
         v["shown"] = json!(true);
     }
     Ok(ToolOutput::Json(v))
