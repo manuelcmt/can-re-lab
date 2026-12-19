@@ -257,6 +257,9 @@ if (mode === 'steps' || mode === 'follow') {
   const v = await tool('verify_signal', { recording: rec, signal: expect.name, ref_window_s: mode === 'follow' ? 1.0 : 1.5 });
   console.log(`verify_signal on the known steps (anchors): ${v.verdict} ${(v.anchors ?? []).map((a) => `${a.value}->${a.decoded}`).join(' ')}`);
   if (v.verdict !== 'PASS') fail('anchor verification failed');
+  const lv = await tool('verify_signal', { recording: rec, signal: expect.name, landmarks: true });
+  console.log(`verify_signal landmarks: ${lv.verdict} ${lv.checks.map((c) => `${c.check}:${c.ok ? 'ok' : 'FAIL'}`).join(' ')}`);
+  if (lv.verdict !== 'PASS') fail(`landmark verification: ${lv.reasons.join('; ')}`);
 }
 console.log('PASS');
 cleanup();

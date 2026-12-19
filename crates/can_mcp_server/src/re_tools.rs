@@ -66,8 +66,9 @@ pub fn definitions() -> Vec<Value> {
                 "anchor": {"type": "number", "description": "Known physical value of the steady/rest state (default: auto rest = 0)."},
                 "no_anchor": {"type": "boolean"}, "no_round": {"type": "boolean"},
                 "register": {"type": "boolean", "default": false}, "name": {"type": "string"}, "unit": {"type": "string"}, "replace": {"type": "boolean"}}}}),
-        json!({"name": "verify_signal", "title": "Verify signal", "description": "Decodes a DBC signal over a recording and gates it: PASS / UNCONFIRMED (continuous: lag-aligned Spearman, steady vs moving, wraps, slope/bias; holds: per-anchor error; events: changes at events). UNCONFIRMED is a stop.",
-            "inputSchema": {"type": "object", "required": ["recording", "signal"], "properties": {"recording": rec, "signal": {"type": "string"}, "can_id": can_id, "max_lag_s": {"type": "number", "default": 2}, "ref_window_s": win}}, "annotations": {"readOnlyHint": true}}),
+        json!({"name": "verify_signal", "title": "Verify signal", "description": "Decodes a DBC signal over a recording and gates it: PASS / UNCONFIRMED (continuous: lag-aligned Spearman, steady vs moving, wraps, slope/bias; holds: per-anchor error; events: changes at events; landmarks=true for a follow/steps recording with approximate positions (a real car): the same limit decodes the same every time, the landmarks are in the script's order and on its side of the rest state, the rest positions decode near their value). UNCONFIRMED is a stop.",
+            "inputSchema": {"type": "object", "required": ["recording", "signal"], "properties": {"recording": rec, "signal": {"type": "string"}, "can_id": can_id, "max_lag_s": {"type": "number", "default": 2}, "ref_window_s": win,
+                "landmarks": {"type": "boolean", "default": false, "description": "Verify on the landmark steps of a follow/steps recording (approximate positions) instead of the reference values."}}}, "annotations": {"readOnlyHint": true}}),
         json!({"name": "check_dbc", "title": "Check a DBC against the bus", "description": "Checks a ready-made DBC (dbc_text, a downloaded candidate name, or the current schema) against a recording: MATCH / UNCLEAR / NO MATCH (IDs, lengths, counters that count) and per signal confirmed / other_scale / plausible / no_change / contradicted / wrong_length / not_on_bus.",
             "inputSchema": {"type": "object", "required": ["recording"], "properties": {"recording": rec, "dbc_text": {"type": "string"}, "candidate": {"type": "string"}, "expect": ids}}, "annotations": {"readOnlyHint": true}}),
         json!({"name": "obd2_read", "title": "Read OBD2 / UDS", "description": "TRANSMITS read-only diagnostic requests (OBD2 mode 01 PIDs, VIN, UDS 22 DIDs) through the adapter and decodes the answers (ISO-TP multi-frame, flow control handled). Requires the bridge in normal mode. Call WITHOUT confirm_transmit first: nothing is sent and the plan is returned; show it to the user, get an explicit yes (parked, ignition on, other OBD dongles removed, at their own risk), then call again with confirm_transmit=true. With duration_sec it polls repeatedly, e.g. inside a recording to build an OBD2 reference.",
@@ -118,6 +119,7 @@ pub async fn call(state: &Arc<AppState>, name: &str, args: &Value) -> Option<Too
             let n = arg_str(args, "name");
             n.and_then(|n| {
                 if state.engine().delete_recording(n) {
+                    state.unpersist(n);
                     Ok(ToolOutput::Json(json!({"deleted": n})))
                 } else {
                     Err(format!("no recording '{n}'"))
@@ -465,6 +467,7 @@ fn start_recording(state: &Arc<AppState>, args: &Value) -> ToolResult {
 fn stop_recording(state: &Arc<AppState>, args: &Value) -> ToolResult {
     let name = arg_str(args, "name")?;
     let t = state.engine().stop_recording(name)?;
+    state.persist(&t);
     state.emit(json!({"type": "reference_ui", "state": "stopped", "recording": name}));
     let mut v = serde_json::to_value(t.info()).map_err(|e| e.to_string())?;
     if t.is_empty() {
@@ -475,7 +478,8 @@ fn stop_recording(state: &Arc<AppState>, args: &Value) -> ToolResult {
 
 fn replace_recording(state: &AppState, t: Trace) -> Value {
     let info = t.info();
-    state.engine().insert_recording(t);
+    let t = state.engine().insert_recording(t);
+    state.persist(&t);
     serde_json::to_value(info).unwrap_or_default()
 }
 
@@ -725,9 +729,18 @@ async fn verify_signal(state: &Arc<AppState>, args: &Value) -> ToolResult {
         ref_window_s: opt_f64(args, "ref_window_s"),
     };
     let spec = FieldSpec::from_signal(&sig);
+    if opt_bool(args, "landmarks") {
+        let r = blocking(move || re::scales::verify_landmarks(&t, key, &spec, sig.factor, sig.offset)).await?;
+        return to_json(&r);
+    }
+    let has_steps = t.reference.iter().any(|r| r.label.as_deref().is_some_and(|l| l.starts_with("step ")));
     let r =
         blocking(move || re::verify::verify(&t, key, &spec, sig.factor, sig.offset, &opts)).await?;
-    to_json(&r)
+    let mut v = serde_json::to_value(&r).map_err(|e| e.to_string())?;
+    if has_steps && v["verdict"] != "PASS" {
+        v["hint"] = json!("This recording has landmark steps with approximate positions (follow/steps): verify_signal with landmarks=true checks repeatability, order and rest instead of exact values.");
+    }
+    Ok(ToolOutput::Json(v))
 }
 
 async fn check_dbc(state: &Arc<AppState>, args: &Value) -> ToolResult {

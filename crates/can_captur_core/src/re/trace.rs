@@ -192,6 +192,72 @@ impl Trace {
         })
     }
 
+    /// Writes the trace as `CANREC1\n`, a u32 LE header length, a JSON header (name, times,
+    /// reference with NaN kept as null) and the frames (t_us u64, key u32, len u8, data), all LE.
+    pub fn write_to(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
+        let kind = |k: RefKind| match k {
+            RefKind::Value => "value",
+            RefKind::Anchor => "anchor",
+            RefKind::Event => "event",
+        };
+        let reference: Vec<serde_json::Value> = self
+            .reference
+            .iter()
+            .map(|r| serde_json::json!([r.t_us, kind(r.kind), r.value.is_finite().then_some(r.value), r.label]))
+            .collect();
+        let head = serde_json::json!({
+            "name": self.name, "start_us": self.start_us, "end_us": self.end_us, "truncated": self.truncated,
+            "reference_source": self.reference_source, "reference": reference, "frames": self.frames.len(),
+        });
+        let head = serde_json::to_vec(&head).map_err(std::io::Error::other)?;
+        w.write_all(b"CANREC1\n")?;
+        w.write_all(&(head.len() as u32).to_le_bytes())?;
+        w.write_all(&head)?;
+        for (t, key, data) in self.frames() {
+            w.write_all(&t.to_le_bytes())?;
+            w.write_all(&key.to_le_bytes())?;
+            w.write_all(&[data.len() as u8])?;
+            w.write_all(data)?;
+        }
+        Ok(())
+    }
+
+    /// Reads a trace written by `write_to`.
+    pub fn read_from(r: &mut impl std::io::Read) -> Result<Trace, String> {
+        let mut buf = vec![];
+        r.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+        if buf.len() < 12 || &buf[..8] != b"CANREC1\n" {
+            return Err("not a CANREC1 recording".into());
+        }
+        let hl = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
+        let head: serde_json::Value = serde_json::from_slice(buf.get(12..12 + hl).ok_or("truncated header")?).map_err(|e| e.to_string())?;
+        let mut t = Trace::new(head["name"].as_str().ok_or("no name")?);
+        let mut p = 12 + hl;
+        while p < buf.len() {
+            let h = buf.get(p..p + 13).ok_or("truncated frame")?;
+            let ts = u64::from_le_bytes(h[..8].try_into().unwrap());
+            let key = u32::from_le_bytes(h[8..12].try_into().unwrap());
+            let len = h[12] as usize;
+            let data = buf.get(p + 13..p + 13 + len).ok_or("truncated frame")?;
+            t.push(ts, key, data);
+            p += 13 + len;
+        }
+        for r in head["reference"].as_array().into_iter().flatten() {
+            let kind = r[1].as_str().and_then(RefKind::parse).ok_or("bad reference kind")?;
+            t.reference.push(RefSample {
+                t_us: r[0].as_u64().ok_or("bad reference time")?,
+                kind,
+                value: r[2].as_f64().unwrap_or(f64::NAN),
+                label: r[3].as_str().map(str::to_string),
+            });
+        }
+        t.start_us = head["start_us"].as_u64().or(t.start_us);
+        t.end_us = head["end_us"].as_u64().or(t.end_us);
+        t.truncated = head["truncated"].as_bool().unwrap_or(false);
+        t.reference_source = head["reference_source"].as_str().map(str::to_string);
+        Ok(t)
+    }
+
     pub fn keys(&self) -> BTreeSet<u32> {
         self.frames.iter().map(|f| f.key).collect()
     }
@@ -578,6 +644,31 @@ pub fn parse_ids(ids: &[String]) -> Result<BTreeSet<u32>, String> {
                 .ok_or_else(|| format!("invalid CAN id '{s}'"))
         })
         .collect()
+}
+
+#[cfg(test)]
+mod persist_tests {
+    use super::*;
+
+    #[test]
+    fn round_trips_frames_and_reference_with_gaps() {
+        let mut t = Trace::new("r1");
+        t.push(1_000, key_of(0x2E4, false, 0), &[1, 2, 3]);
+        t.push(2_000, key_of(0x1F5, false, 1), &[9; 64]);
+        t.add_reference(RefSample { t_us: 1_500, kind: RefKind::Value, value: 4.5, label: None });
+        t.add_reference(RefSample { t_us: 1_600, kind: RefKind::Value, value: f64::NAN, label: None });
+        t.add_reference(RefSample { t_us: 1_700, kind: RefKind::Event, value: f64::NAN, label: Some("step 1: Centre = 0".into()) });
+        t.reference_source = Some("ui".into());
+        let mut b = vec![];
+        t.write_to(&mut b).unwrap();
+        let u = Trace::read_from(&mut b.as_slice()).unwrap();
+        assert_eq!(u.name, "r1");
+        assert_eq!(u.frames().map(|(a, k, d)| (a, k, d.to_vec())).collect::<Vec<_>>(), t.frames().map(|(a, k, d)| (a, k, d.to_vec())).collect::<Vec<_>>());
+        assert_eq!(u.reference.len(), 3);
+        assert!(u.reference[1].value.is_nan());
+        assert_eq!(u.reference[2].label.as_deref(), Some("step 1: Centre = 0"));
+        assert_eq!((u.start_us, u.end_us, u.reference_source.as_deref()), (Some(1_000), Some(2_000), Some("ui")));
+    }
 }
 
 #[cfg(test)]

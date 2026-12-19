@@ -41,6 +41,8 @@ pub struct AppState {
     pub vehicle_index: Mutex<Option<serde_json::Value>>,
     /// Fields the user marked in the lab page's live ranking ("This one"), oldest first.
     pub picks: Mutex<Vec<serde_json::Value>>,
+    /// Where finished recordings are saved (one .canrec file each); None: memory only.
+    pub data_dir: Mutex<Option<std::path::PathBuf>>,
 }
 
 impl AppState {
@@ -58,7 +60,61 @@ impl AppState {
             candidates: Mutex::new(BTreeMap::new()),
             vehicle_index: Mutex::new(None),
             picks: Mutex::new(Vec::new()),
+            data_dir: Mutex::new(None),
         }
+    }
+
+    fn recording_path(&self, name: &str) -> Option<std::path::PathBuf> {
+        let dir = self.data_dir.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+        let safe: String = name
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' })
+            .collect();
+        Some(dir.join(format!("{safe}.canrec")))
+    }
+
+    /// Saves a finished recording (write to a temp file, then rename). Errors are logged only.
+    pub fn persist(&self, t: &can_captur_core::re::Trace) {
+        let Some(path) = self.recording_path(&t.name) else { return };
+        let tmp = path.with_extension("canrec.tmp");
+        let r = std::fs::File::create(&tmp)
+            .and_then(|f| {
+                let mut w = std::io::BufWriter::new(f);
+                t.write_to(&mut w)?;
+                std::io::Write::flush(&mut w)
+            })
+            .and_then(|_| std::fs::rename(&tmp, &path));
+        if let Err(e) = r {
+            eprintln!("[can-mcp] could not save recording '{}' to {}: {e}", t.name, path.display());
+        }
+    }
+
+    pub fn unpersist(&self, name: &str) {
+        if let Some(path) = self.recording_path(name) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Sets the data directory (created if missing) and loads every recording saved there.
+    pub fn load_recordings(&self, dir: std::path::PathBuf) -> Result<usize, String> {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut n = 0;
+        let mut entries: Vec<_> = std::fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten().map(|e| e.path()).collect();
+        entries.sort();
+        for p in entries.into_iter().filter(|p| p.extension().is_some_and(|x| x == "canrec")) {
+            match std::fs::File::open(&p)
+                .map_err(|e| e.to_string())
+                .and_then(|f| can_captur_core::re::Trace::read_from(&mut std::io::BufReader::new(f)))
+            {
+                Ok(t) => {
+                    self.engine().insert_recording(t);
+                    n += 1;
+                }
+                Err(e) => eprintln!("[can-mcp] skipping {}: {e}", p.display()),
+            }
+        }
+        *self.data_dir.lock().unwrap_or_else(|p| p.into_inner()) = Some(dir);
+        Ok(n)
     }
 
     pub fn engine(&self) -> MutexGuard<'_, Engine> {

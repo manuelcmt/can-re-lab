@@ -213,7 +213,10 @@ async fn record(
         .engine()
         .close_window(id)
         .ok_or("capture window lost (engine was reset)")?;
-    let _ = state.engine().stop_recording(&rec);
+    let stopped = state.engine().stop_recording(&rec);
+    if let Ok(t) = stopped {
+        state.persist(&t);
+    }
     state.emit(json!({"type": "capture", "phase": phase, "state": "finished", "label": label, "frames": w.frames}));
     if w.frames == 0 {
         return Err("no CAN frames were received during the capture. Check that the adapter is connected in the web UI, the bitrate matches the vehicle (500 kbps for most OBD-II buses) and the ignition is on.".into());

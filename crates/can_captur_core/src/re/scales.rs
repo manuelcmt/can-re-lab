@@ -60,6 +60,10 @@ pub struct Landmark {
     /// Rough value the script expected ("~ 15" in the step label), for the order check.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected: Option<f64>,
+    /// The field settled for at least 0.5 s during the hold; false: still moving (read at the end).
+    pub settled: bool,
+    /// How long the field stayed within 1% of range of the reading at the end of the hold.
+    pub settled_s: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -113,15 +117,50 @@ fn raw_series(trace: &Trace, key: u32, spec: &FieldSpec) -> Result<(Vec<f64>, Ve
     Ok((t, v))
 }
 
-fn hold_raw(t: &[f64], v: &[f64], from: f64, to: f64) -> Option<f64> {
-    let w: Vec<f64> = t.iter().zip(v).filter(|(ti, _)| **ti >= from && **ti <= to).map(|(_, x)| *x).collect();
-    (w.len() >= 2).then(|| median(&w))
+/// The value a hold settled at: the window runs from the step mark to the end of the hold (the
+/// next gap in the continuous reference, else `hold_s`); the settled part is the longest tail of
+/// the window that stays within `tol` of its final value. A person still moving when the
+/// measured part began (late after a long move) only shortens that tail.
+/// Returns (raw, settled seconds, settled at least 0.5 s).
+fn settled_raw(t: &[f64], v: &[f64], from: f64, to: f64, tol: f64) -> Option<(f64, f64, bool)> {
+    let idx: Vec<usize> = (0..t.len()).filter(|&i| t[i] >= from && t[i] <= to).collect();
+    if idx.len() < 2 {
+        return None;
+    }
+    let tail: Vec<f64> = idx[idx.len() - (idx.len() / 4).max(1)..].iter().map(|&i| v[i]).collect();
+    let fin = median(&tail);
+    let mut k = idx.len() - 1;
+    while k > 0 && (v[idx[k - 1]] - fin).abs() <= tol {
+        k -= 1;
+    }
+    let dur = t[idx[idx.len() - 1]] - t[idx[k]];
+    let part: Vec<f64> = idx[k..].iter().map(|&i| v[i]).collect();
+    Some((median(&part), dur, dur >= 0.5))
+}
+
+/// End of the hold that starts at `te`: the next gap (NaN value) in the continuous reference.
+fn hold_end(trace: &Trace, te: f64, hold_s: f64) -> f64 {
+    trace
+        .reference
+        .iter()
+        .filter(|r| r.kind == RefKind::Value && !r.value.is_finite())
+        .map(|r| r.t_us as f64 / 1e6)
+        .find(|tg| *tg > te + 0.2 && *tg < te + 10.0)
+        .unwrap_or(te + hold_s)
+}
+
+/// Landmarks of a steps / follow recording for a field (see `landmarks`).
+pub fn field_landmarks(trace: &Trace, key: u32, spec: &FieldSpec) -> Result<Vec<Landmark>, String> {
+    let (t, v) = raw_series(trace, key, spec)?;
+    Ok(landmarks(trace, &t, &v, 2.0))
 }
 
 /// Landmarks from a steps recording: every step event ("step N: ...") with the anchor at the same
-/// time, if any (a known value). Without step events: the low end, the high end and the most
-/// common raw value (a rest state) of the recording.
+/// time, if any (a known value), read where the field settled during the hold. Without step
+/// events: the low end, the high end and the most common raw value (a rest state) of the recording.
 fn landmarks(trace: &Trace, t: &[f64], v: &[f64], hold_s: f64) -> Vec<Landmark> {
+    let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(*x), b.max(*x)));
+    let tol = (0.01 * (hi - lo)).max(1.0);
     let anchors: Vec<(f64, f64)> = trace
         .reference
         .iter()
@@ -132,7 +171,7 @@ fn landmarks(trace: &Trace, t: &[f64], v: &[f64], hold_s: f64) -> Vec<Landmark> 
     for r in trace.reference.iter().filter(|r| r.kind == RefKind::Event) {
         let Some(label) = r.label.as_deref().filter(|l| l.starts_with("step ")) else { continue };
         let te = r.t_us as f64 / 1e6;
-        let Some(raw) = hold_raw(t, v, te + 0.3, te + hold_s - 0.1) else { continue };
+        let Some((raw, settled_s, settled)) = settled_raw(t, v, te, hold_end(trace, te, hold_s), tol) else { continue };
         let stated = label
             .rsplit_once(" = ")
             .and_then(|(_, x)| x.trim().parse::<f64>().ok());
@@ -142,7 +181,7 @@ fn landmarks(trace: &Trace, t: &[f64], v: &[f64], hold_s: f64) -> Vec<Landmark> 
             .or(stated);
         let known = anchors.iter().any(|(ta, _)| (ta - te).abs() < 1.0);
         let name = label.split(" = ").next().unwrap_or(label).split(" ~ ").next().unwrap_or(label).trim().to_string();
-        out.push(Landmark { label: name, raw, stated, known, expected });
+        out.push(Landmark { label: name, raw, stated, known, expected, settled, settled_s: round_to(settled_s, 2) });
     }
     if out.is_empty() {
         let mut s = v.to_vec();
@@ -153,9 +192,9 @@ fn landmarks(trace: &Trace, t: &[f64], v: &[f64], hold_s: f64) -> Vec<Landmark> 
             *counts.entry(x.round() as i64).or_default() += 1;
         }
         let mode = counts.iter().max_by_key(|(_, c)| **c).map(|(k, _)| *k as f64).unwrap_or(0.0);
-        out.push(Landmark { label: "low end (1%)".into(), raw: q(0.01), stated: None, known: false, expected: None });
-        out.push(Landmark { label: "high end (99%)".into(), raw: q(0.99), stated: None, known: false, expected: None });
-        out.push(Landmark { label: "most common value".into(), raw: mode, stated: None, known: false, expected: None });
+        out.push(Landmark { label: "low end (1%)".into(), raw: q(0.01), stated: None, known: false, expected: None, settled: true, settled_s: 0.0 });
+        out.push(Landmark { label: "high end (99%)".into(), raw: q(0.99), stated: None, known: false, expected: None, settled: true, settled_s: 0.0 });
+        out.push(Landmark { label: "most common value".into(), raw: mode, stated: None, known: false, expected: None, settled: true, settled_s: 0.0 });
     }
     out
 }
@@ -310,6 +349,9 @@ pub fn propose(
             }
         }
     }
+    for l in lms.iter().filter(|l| !l.settled) {
+        warnings.push(format!("'{}' never settled during its hold (still moving for all but {} s): its reading is where the control was at the end; hold longer or redo it.", l.label, l.settled_s));
+    }
     let hint = if prs.is_empty() {
         "No quantity given: the options are ranked by the fitted factor only. Pass quantity (steering_angle = either wheel, steering_wheel_angle, road_wheel_angle, pedal_percent, vehicle_speed, engine_rpm, brake_pressure) for plausibility, and let the user pick the option whose readings make sense.".into()
     } else {
@@ -326,6 +368,117 @@ pub fn propose(
         warnings,
         hint,
     })
+}
+
+/// One check of `verify_landmarks`.
+#[derive(Debug, Clone, Serialize)]
+pub struct LandmarkCheck {
+    pub check: String,
+    pub ok: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LandmarkVerify {
+    pub verdict: &'static str,
+    pub mode: &'static str,
+    /// label, decoded physical value, settled
+    pub decoded: Vec<(String, f64, bool)>,
+    pub checks: Vec<LandmarkCheck>,
+    pub reasons: Vec<String>,
+}
+
+/// Verifies a scaled field against a follow / steps recording whose positions are approximate
+/// (a real car: no readout). It does not compare values with the script's numbers; it checks what
+/// a correct decoding must show anyway:
+/// - repeatability: the same mechanical limit (a lock, the floor) decodes the same every time
+///   (within 2% of the decoded span), the same rest position within 20% (each ±10%: centring by eye);
+/// - order: the decoded landmarks are in the script's order (Spearman >= 0.9) and on the script's
+///   side of the rest state (at most one exception: a misread step);
+/// - known: the known landmarks (rest states) decode within 10% of span of their stated value.
+/// Landmarks that never settled are left out. PASS needs 4 settled landmarks and every check.
+pub fn verify_landmarks(trace: &Trace, key: u32, spec: &FieldSpec, factor: f64, offset: f64) -> Result<LandmarkVerify, String> {
+    let lms = field_landmarks(trace, key, spec)?;
+    if !lms.iter().any(|l| l.expected.is_some()) {
+        return Err("no landmark steps in this recording (record with reference=follow or steps)".into());
+    }
+    let dec = |l: &Landmark| factor * l.raw + offset;
+    let decoded: Vec<(String, f64, bool)> = lms.iter().map(|l| (l.label.clone(), round_sig(dec(l), 5), l.settled)).collect();
+    let use_: Vec<&Landmark> = lms.iter().filter(|l| l.settled && l.expected.is_some()).collect();
+    let mut checks = vec![];
+    let mut reasons = vec![];
+    let unsettled: Vec<&str> = lms.iter().filter(|l| !l.settled).map(|l| l.label.as_str()).collect();
+    if !unsettled.is_empty() {
+        reasons.push(format!("left out, never settled: {}", unsettled.join(", ")));
+    }
+    if use_.len() < 4 {
+        reasons.push(format!("only {} settled landmarks (need 4)", use_.len()));
+        return Ok(LandmarkVerify { verdict: "UNCONFIRMED", mode: "landmarks", decoded, checks, reasons });
+    }
+    let vals: Vec<f64> = use_.iter().map(|l| dec(l)).collect();
+    let span = vals.iter().cloned().fold(f64::NEG_INFINITY, f64::max) - vals.iter().cloned().fold(f64::INFINITY, f64::min);
+    let span = span.max(1e-9);
+    let exps: Vec<f64> = use_.iter().map(|l| l.expected.unwrap()).collect();
+    let (emin, emax) = exps.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(*x), b.max(*x)));
+    let rest = use_.iter().find(|l| l.known).and_then(|l| l.stated).unwrap_or(0.0);
+    // repeatability per script position
+    let mut groups: std::collections::BTreeMap<i64, Vec<(f64, &Landmark)>> = Default::default();
+    for (l, v) in use_.iter().zip(&vals) {
+        groups.entry((l.expected.unwrap() * 1000.0).round() as i64).or_default().push((*v, l));
+    }
+    for (e, g) in &groups {
+        if g.len() < 2 {
+            continue;
+        }
+        let e = *e as f64 / 1000.0;
+        let (kind, frac) = if e == emin || e == emax {
+            ("limit", 0.02)
+        } else if g.iter().all(|(_, l)| l.known) {
+            ("rest", 0.20) // each within ±10% (the rest check), so two may differ by 20%
+        } else {
+            continue; // "a little left" is not meant to repeat exactly
+        };
+        let lo = g.iter().map(|x| x.0).fold(f64::INFINITY, f64::min);
+        let hi = g.iter().map(|x| x.0).fold(f64::NEG_INFINITY, f64::max);
+        let ok = hi - lo <= frac * span;
+        checks.push(LandmarkCheck {
+            check: format!("repeat {kind} '{}'", g[0].1.label.trim_start_matches(|c: char| c != ':').trim_start_matches(':').trim()),
+            ok,
+            detail: format!("{} times, spread {} (allowed {:.0}% of span = {})", g.len(), round_sig(hi - lo, 3), frac * 100.0, round_sig(frac * span, 3)),
+        });
+    }
+    // order and sides
+    let rho = super::stats::spearman(&exps, &vals);
+    let rho = if factor < 0.0 { -rho } else { rho };
+    checks.push(LandmarkCheck { check: "order".into(), ok: rho >= 0.9, detail: format!("Spearman script vs decoded {:.3} (need 0.9)", rho) });
+    let wrong: Vec<String> = use_
+        .iter()
+        .zip(&vals)
+        .filter(|(l, v)| {
+            let (de, dv) = (l.expected.unwrap() - rest, **v - rest);
+            de.abs() > 0.03 * (emax - emin) && dv.abs() > 0.03 * span && de.signum() != dv.signum()
+        })
+        .map(|(l, v)| format!("{} reads {}", l.label, round_sig(*v, 3)))
+        .collect();
+    checks.push(LandmarkCheck {
+        check: "sides".into(),
+        ok: wrong.len() <= 1,
+        detail: if wrong.is_empty() { "every landmark on the script's side of the rest state".into() } else { format!("on the other side: {}", wrong.join("; ")) },
+    });
+    // rest
+    for (l, v) in use_.iter().zip(&vals).filter(|(l, _)| l.known) {
+        let s = l.stated.unwrap_or(rest);
+        checks.push(LandmarkCheck {
+            check: format!("known '{}'", l.label),
+            ok: (v - s).abs() <= 0.10 * span,
+            detail: format!("decodes {} for {} (allowed ±{})", round_sig(*v, 3), s, round_sig(0.10 * span, 3)),
+        });
+    }
+    for c in checks.iter().filter(|c| !c.ok) {
+        reasons.push(format!("{}: {}", c.check, c.detail));
+    }
+    let pass = checks.iter().all(|c| c.ok);
+    Ok(LandmarkVerify { verdict: if pass { "PASS" } else { "UNCONFIRMED" }, mode: "landmarks", decoded, checks, reasons })
 }
 
 #[cfg(test)]
@@ -377,7 +530,67 @@ mod tests {
         let r = propose(&t, key_of(0x2E4, false, 0), &spec, Some("steering_angle"), None, None).unwrap();
         let q: Vec<_> = r.options.iter().filter_map(|o| o.as_quantity.as_deref()).collect();
         assert!(q.contains(&"steering_wheel_angle") && q.contains(&"road_wheel_angle"), "{r:#?}");
-        // a centre held 1 raw off zero still gives offset 0
+        // a centre held 1 raw off zero still gives offset 0 (see also the settling test)
         assert!(r.options.iter().all(|o| o.offset == 0.0), "{r:#?}");
+    }
+
+    /// A follow run: marks at the start of each measured part, gaps at its end; the person is late
+    /// on one step (still moving for the first second) and centres by eye (+/-5 deg).
+    fn follow_trace(late_on: usize) -> Trace {
+        let mut t = Trace::new("follow");
+        let key = key_of(0x2E4, false, 0);
+        let plan: [(&str, f64, bool, f64); 8] = [("Centre", 0.0, true, 0.0), ("RIGHT to the lock", 45.0, false, 45.0), ("Back to the centre", 0.0, true, -4.6),
+            ("A little LEFT of centre", -12.0, false, -24.0), ("RIGHT to the lock", 45.0, false, 45.0), ("LEFT to the lock", -45.0, false, -45.0),
+            ("A little RIGHT of centre", 15.0, false, 9.0), ("Back to the centre", 0.0, true, 6.8)];
+        let mut ts = 0.0;
+        let mut prev = 0.0;
+        for (n, (say, exp, known, actual)) in plan.iter().enumerate() {
+            // 2.5 s of move/settle before the mark, then the 2.5 s measured part
+            for k in 0..250 {
+                let tt = ts + k as f64 * 0.02;
+                let mut deg = if tt - ts < 1.0 { prev + (actual - prev) * (tt - ts) } else { *actual };
+                if n == late_on && tt - ts < 3.5 {
+                    deg = prev + (actual - prev) * ((tt - ts) / 3.5);
+                }
+                let raw = ((deg * 10.0).round() as i16).to_le_bytes();
+                t.push((tt * 1e6) as u64, key, &[raw[0], raw[1], 0, 0, 0, 0, 0, 0]);
+            }
+            let te = ((ts + 2.5) * 1e6) as u64;
+            let lab = if *known { format!("step {}: {say} = {exp}", n + 1) } else { format!("step {}: {say} ~ {exp}", n + 1) };
+            t.add_reference(RefSample { t_us: te, kind: RefKind::Event, value: f64::NAN, label: Some(lab) });
+            t.add_reference(RefSample { t_us: te, kind: RefKind::Value, value: *exp, label: None });
+            if *known {
+                t.add_reference(RefSample { t_us: te, kind: RefKind::Anchor, value: *exp, label: None });
+            }
+            t.add_reference(RefSample { t_us: te + 2_500_000, kind: RefKind::Value, value: f64::NAN, label: None });
+            prev = *actual;
+            ts += 5.0;
+        }
+        t
+    }
+
+    #[test]
+    fn landmarks_read_where_the_field_settled() {
+        let t = follow_trace(6);
+        let l = field_landmarks(&t, key_of(0x2E4, false, 0), &FieldSpec::little(0, 16, true)).unwrap();
+        // step 7 was still moving for the first second of its measured part: read where it settled
+        assert_eq!(l[6].raw, 90.0, "{l:#?}");
+        assert!(l[6].settled && l[6].settled_s < 1.6, "{l:#?}");
+        assert!(l.iter().all(|x| x.settled));
+    }
+
+    #[test]
+    fn landmark_verification_accepts_the_right_scale_only() {
+        let t = follow_trace(99);
+        let key = key_of(0x2E4, false, 0);
+        let spec = FieldSpec::little(0, 16, true);
+        let ok = verify_landmarks(&t, key, &spec, 0.1, 0.0).unwrap();
+        assert_eq!(ok.verdict, "PASS", "{ok:#?}");
+        // the same scale with the wrong sign: order and sides fail
+        let bad = verify_landmarks(&t, key, &spec, -0.1, 0.0).unwrap();
+        assert_eq!(bad.verdict, "UNCONFIRMED", "{bad:#?}");
+        // a wrong offset: the rest landmarks fail
+        let off = verify_landmarks(&t, key, &spec, 0.1, 20.0).unwrap();
+        assert_eq!(off.verdict, "UNCONFIRMED", "{off:#?}");
     }
 }

@@ -136,6 +136,15 @@ that only shares the trend (a warming coolant temperature) no longer competes wi
 moves. The table shows the combined score, R² and "moves r". `node scripts/gpu_check.mjs` checks the shader against
 the CPU scorer.
 
+**Landmark verification** (`verify_signal(..., landmarks=true)`): for follow/steps recordings with approximate
+positions. Each landmark is read where the field settled during its hold (a late arrival only shortens the settled
+part; a landmark that never settles is left out and reported). PASS needs: the same limit decoding the same every time
+(2% of span), rest positions within ±10% (centring by eye), the script's order (Spearman >= 0.9), the script's side of
+the rest state (one exception allowed). An anchor check that fails on such a recording points here.
+
+**Recordings are saved** in `recordings/` (`--data-dir`, `--no-persist` to keep them in memory only), one `.canrec`
+file each, written when a recording stops or changes and loaded at startup; `delete_recording` removes the file.
+
 **Scale interpretations** (`propose_scales(recording, can_id, start_bit, length, ..., quantity?, show?)`): in a real car
 only the rest states are exactly known, so instead of one fitted number (0.0833, offset -0.33) the assistant proposes
 the typical OEM factors, the offset from the rest landmark, and what each landmark of the steps run would read (e.g.

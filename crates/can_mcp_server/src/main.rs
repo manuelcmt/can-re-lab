@@ -32,12 +32,24 @@ struct Args {
     /// Extra browser origins allowed to use /ws and /mcp (loopback origins are always allowed).
     #[arg(long = "allow-origin")]
     allow_origins: Vec<String>,
+    /// Directory where finished recordings are saved and loaded from at startup.
+    #[arg(long, default_value = "recordings")]
+    data_dir: std::path::PathBuf,
+    /// Keep recordings in memory only (nothing saved or loaded).
+    #[arg(long)]
+    no_persist: bool,
 }
 
 #[tokio::main]
 async fn main() {
     let args = Args::parse();
     let state = Arc::new(AppState::new(args.bitrate, args.allow_origins));
+    if !args.no_persist {
+        match state.load_recordings(args.data_dir.clone()) {
+            Ok(n) => eprintln!("[can-mcp] recordings saved in {} ({n} loaded)", args.data_dir.display()),
+            Err(e) => eprintln!("[can-mcp] recordings not persisted: {e}"),
+        }
+    }
 
     if args.simulate {
         state
