@@ -74,7 +74,7 @@ await js(`document.getElementById('wsUrl').value = ${JSON.stringify(server.repla
 await js(`document.getElementById('liveUse').value = 'cpu'; document.getElementById('liveUse').dispatchEvent(new Event('change'))`);
 await js(`document.getElementById('simulate').click()`);
 await until(`document.getElementById('bridgeStatus').textContent.includes('connected') && !document.getElementById('bridgeStatus').textContent.includes('dis')`, 20000, 'the bridge');
-await js(`document.getElementById('simFollow').checked = true`);
+await js(`window.labSimFollow = true`);
 
 // a vehicle profile, created in the UI
 await js(`document.getElementById('profileNew').click()`);

@@ -196,7 +196,7 @@
 </section>
 
 <details id="conn" open>
-<summary>Connection: adapter, server, simulator</summary>
+<summary>Connection: adapter and server</summary>
 <fieldset>
   <legend>Adapter</legend>
   <button id="connect">Connect USB adapter…</button>
@@ -220,15 +220,7 @@
   <span id="stats"></span>
 </fieldset>
 
-<fieldset id="simControls" hidden>
-  <legend>Simulated vehicle</legend>
-  <label><input id="simBrake" type="checkbox"> brake pedal</label>
-  <label>throttle <input id="simThrottle" type="range" min="0" max="100" value="0"></label>
-  <label>steering <input id="simSteering" type="range" min="-450" max="450" value="0"></label>
-  <label><input id="simLeft" type="checkbox"> left blinker</label>
-  <label><input id="simRight" type="checkbox"> right blinker</label>
-  <label title="For trying the live ranking without a car: the reference (slider, or the guided target 0.6 s late) drives the simulated car"><input id="simFollow" type="checkbox"> reference drives the car</label>
-</fieldset>
+
 </details>
 
 <dialog id="profileDlg" aria-label="New vehicle profile">
@@ -287,6 +279,9 @@ import { Workspace } from './workspace.js';
 import { FollowReference } from './follow-ref.js';
 
 const $ = (id) => document.getElementById(id);
+// tests only (no UI): with the page's own simulator, the reference drives the simulated car
+// (scripts/*_e2e.mjs set window.labSimFollow = true)
+const simFollow = () => window.labSimFollow === true;
 const log = (msg) => { $('log').textContent += `${new Date().toISOString().slice(11, 23)}  ${msg}\n`; $('log').scrollTop = 1e9; };
 // the lab workspace talks to the same server as the bridge (HTTP API next to /ws)
 const workspace = new Workspace({ base: () => $('wsUrl').value.replace(/^ws/, 'http').replace(/\/ws$/, ''), log });
@@ -486,7 +481,7 @@ document.addEventListener('keydown', (e) => {
 /** With "reference drives the car" on the lab's own simulator: a simulated driver who starts each
  * step after a short reaction, moves the control over ~1.2 s and then confirms. */
 function simDriver(ev, st) {
-  if (!$('simFollow').checked || !stopSim) return null;
+  if (!simFollow() || !stopSim) return null;
   const steer = ev.visual === 'steering';
   const get = () => (steer ? simVehicle.steering : st.min + (simVehicle.throttle / 100) * (st.max - st.min));
   const set = (v) => {
@@ -584,7 +579,7 @@ function showReferencePanel(ev) {
       onAnchor: (tMs, v, label) => { bridge?.sendReferenceAt('anchor', v, tMs, label); },
       onLive: (tMs, v) => {
         live.refNow = v;
-        if ($('simFollow').checked && stopSim) {
+        if (simFollow() && stopSim) {
           delayed.push([tMs, v]);
           while (delayed.length > 1 && delayed[1][0] <= tMs - 900) delayed.shift();
           const lagged = delayed[0][1];
@@ -596,7 +591,7 @@ function showReferencePanel(ev) {
     });
     live.follow = f;
     // the lab's simulated driver centres and presses Ready by itself
-    if ($('simFollow').checked && stopSim) setTimeout(() => {
+    if (simFollow() && stopSim) setTimeout(() => {
       if (ev.visual === 'steering') simVehicle.steering = f.first.value;
       setTimeout(() => f.ready(), 1200);
     }, 500);
@@ -661,7 +656,7 @@ function showReferencePanel(ev) {
       live.refNow = v;
       send('value', v);
       live.worker.postMessage({ type: 'ref', t: now / 1000, v });
-      if ($('simFollow').checked && stopSim) {
+      if (simFollow() && stopSim) {
         delayed.push([now, v]);
         while (delayed.length > 1 && delayed[1][0] <= now - 600) delayed.shift();
         const lagged = delayed[0][1];
@@ -685,7 +680,7 @@ function showReferencePanel(ev) {
       live.refNow = v;
       send('value', v);
       live.worker.postMessage({ type: 'ref', t: performance.now() / 1000, v });
-      if ($('simFollow').checked && stopSim) simVehicle.throttle = Math.max(0, Math.min(100, ((v - s.min) / ((s.max - s.min) || 1)) * 100));
+      if (simFollow() && stopSim) simVehicle.throttle = Math.max(0, Math.min(100, ((v - s.min) / ((s.max - s.min) || 1)) * 100));
     }, 50);
     startLive(ev);
   } else if (ev.mode === 'holds') {
@@ -775,7 +770,6 @@ async function bringUp(openPromise, sim) {
     live.worker.postMessage({ type: 'clear' });
     ch.addDetector(liveDetector);
     if (sim) {
-      $('simControls').hidden = false;
     }
     $('close').disabled = false;
   } catch (e) {
@@ -801,16 +795,10 @@ $('close').onclick = async () => {
   clearInterval(sweepTimer);
   bridge?.close();
   await dev?.close();
-  $('simControls').hidden = true;
   $('close').disabled = true;
   log('closed');
 };
 
-$('simBrake').onchange = (e) => { simVehicle.brake = e.target.checked; };
-$('simThrottle').oninput = (e) => { simVehicle.throttle = Number(e.target.value); };
-$('simSteering').oninput = (e) => { simVehicle.steering = Number(e.target.value) / 10; };
-$('simLeft').onchange = (e) => { simVehicle.leftBlinker = e.target.checked; };
-$('simRight').onchange = (e) => { simVehicle.rightBlinker = e.target.checked; };
 
 setInterval(() => {
   if (bridge) $('stats').textContent = `sent ${bridge.sent} frames, dropped ${bridge.dropped}`;

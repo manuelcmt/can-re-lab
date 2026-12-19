@@ -92,7 +92,7 @@ await until(`document.readyState === 'complete' && !!document.getElementById('si
 await js(`document.getElementById('wsUrl').value = ${JSON.stringify(wsUrl)}`);
 await js(`document.getElementById('liveUse').value = ${JSON.stringify(scorer)}; document.getElementById('liveUse').dispatchEvent(new Event('change')); document.getElementById('simulate').click()`);
 await until(`document.getElementById('bridgeStatus').textContent === 'connected'`, 15000, 'the bridge');
-await js(`document.getElementById('simFollow').checked = true`);
+await js(`window.labSimFollow = true`);
 const backend = await until(`(t => t && t !== '…' && t)(document.getElementById('liveBackend').textContent)`, 15000, 'the scorer');
 console.log(`scorer: ${backend}`);
 
