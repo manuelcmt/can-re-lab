@@ -1,22 +1,19 @@
 #!/usr/bin/env node
-// End-to-end check of the lab workspace in headless Edge against a FRESH server (never the bench
-// server on :8765): the page's simulated vehicle feeds the bus; a vehicle profile is created in
-// the UI; the ID table and the heatmap fill; "Find a signal…" runs the steering wizard with the
-// simulated driver following the virtual wheel; the ×0.1 card is chosen; the signal lands in the
-// profile verified. Screenshots go to --shots (a directory).
-//   node scripts/lab_e2e.mjs --server http://127.0.0.1:8766 --page http://127.0.0.1:8000/lab.html --shots /tmp/shots
+// End-to-end check of the lab, entirely in the browser (headless Edge, no server): the page's
+// simulated vehicle feeds the bus; a vehicle profile is created in the UI; the ID table and the
+// heatmap fill; "Find a signal…" runs the steering wizard with the simulated driver following the
+// virtual wheel; the leading scale card is chosen; the signal lands in the profile verified; a
+// gauge is saved; after a reload the profile, its signal and the recording are still there.
+// Screenshots go to --shots (a directory).
+//   node scripts/lab_e2e.mjs --page http://127.0.0.1:8000/lab.html --shots /tmp/shots
 import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const arg = (k, d) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : d; };
-const server = arg('--server', 'http://127.0.0.1:8766');
 const page = arg('--page', 'http://127.0.0.1:8000/lab.html');
 const shots = arg('--shots', null);
-if (/:8765\b/.test(server)) { console.error('refusing to test against the bench server on :8765'); process.exit(2); }
-const status = await (await fetch(`${server}/api/status`)).json();
-if (status.source?.bridge_clients) { console.error(`${server} has a bridge client: not a fresh test server`); process.exit(2); }
 
 const port = 9300 + Math.floor(Math.random() * 500);
 const prof = mkdtempSync(join(tmpdir(), 'labe2e-'));
@@ -69,12 +66,9 @@ const shot = async (name) => {
 await cdp('Runtime.enable');
 await cdp('Emulation.setDeviceMetricsOverride', { width: 1500, height: 1100, deviceScaleFactor: 1, mobile: false });
 await cdp('Page.navigate', { url: page });
-await until(`document.readyState === 'complete' && !!document.getElementById('profileSel')`, 15000, 'the lab page');
-await js(`document.getElementById('wsUrl').value = ${JSON.stringify(server.replace(/^http/, 'ws') + '/ws')}`);
-await js(`document.getElementById('liveUse').value = 'cpu'; document.getElementById('liveUse').dispatchEvent(new Event('change'))`);
+await until(`document.getElementById('log')?.textContent.includes('lab engine ready')`, 20000, 'the lab engine');
+await js(`window.labSimFollow = true; document.getElementById('liveUse').value = 'cpu'; document.getElementById('liveUse').dispatchEvent(new Event('change'))`);
 await js(`document.getElementById('simulate').click()`);
-await until(`document.getElementById('bridgeStatus').textContent.includes('connected') && !document.getElementById('bridgeStatus').textContent.includes('dis')`, 20000, 'the bridge');
-await js(`window.labSimFollow = true`);
 
 // a vehicle profile, created in the UI
 await js(`document.getElementById('profileNew').click()`);
@@ -84,15 +78,15 @@ await js(`(() => { const s = (id, v) => { document.getElementById(id).value = v;
 await until(`document.getElementById('profileSel').selectedOptions[0]?.textContent.startsWith('Sim car')`, 8000, 'the new profile');
 console.log(`profile: ${await js(`document.getElementById('profileSel').selectedOptions[0].textContent`)} · ${await js(`document.getElementById('profileInfo').textContent`)}`);
 
-// the ID table and the heatmap
+// traffic: the ID table and the heatmap
 await until(`document.querySelectorAll('#idTable tbody tr').length >= 5`, 15000, 'the ID table');
 await js(`[...document.querySelectorAll('#idTable tbody tr')].find((r) => r.cells[0].textContent === '0x2E4').click()`);
 await until(`document.getElementById('detailHead').textContent.startsWith('0x2E4') && document.querySelectorAll('#heat td.bit').length === 64`, 8000, 'the heatmap');
-const ids = await js(`[...document.querySelectorAll('#idTable tbody tr')].map((r) => r.cells[0].textContent + ' ' + r.cells[2].textContent + 'Hz ' + r.cells[5].textContent.trim()).join(' | ')`);
-console.log(`IDs: ${ids}`);
-await shot('workspace');
+console.log(`IDs: ${await js(`[...document.querySelectorAll('#idTable tbody tr')].map((r) => r.cells[0].textContent + ' ' + r.cells[2].textContent + 'Hz ' + r.cells[5].textContent.trim()).join(' | ')`)}`);
+console.log(`bus: ${await js(`document.getElementById('busStats').textContent`)}`);
+await shot('traffic');
 
-// "Find a signal in this ID…": steering, the simulated driver follows the virtual wheel
+// "Find a signal in this ID…": steering; the simulated driver follows the virtual wheel
 await js(`document.getElementById('findHere').click()`);
 await js(`(() => { document.getElementById('wizControl').value = 'steering'; document.getElementById('wizName').value = 'SteeringAngle';
   document.querySelector('#wizForm button[value=ok]').click(); })()`);
@@ -104,7 +98,6 @@ await until(`['wiz-choose', 'wiz-failed'].includes(document.getElementById('wizS
 const st = await js(`document.getElementById('wizStatus').textContent`);
 console.log(`wizard: ${st}`);
 if (!st.startsWith('Found 0x2E4 0|16')) fail(`expected 0x2E4 0|16: ${st}`);
-await until(`document.querySelectorAll('#scaleCards .scale-card').length > 0`, 8000, 'the scale cards');
 console.log(`cards: ${await js(`[...document.querySelectorAll('#scaleCards .scale-card .head')].map((h) => h.textContent).join(' | ')`)}`);
 await js(`document.getElementById('scalePanel').scrollIntoView()`);
 await shot('scale-cards');
@@ -117,10 +110,29 @@ await js(`window.scrollTo(0, 0)`);
 await until(`[...document.querySelectorAll('#detailSignals li')].some((l) => l.textContent.includes('SteeringAngle') && l.textContent.includes('PASS'))`, 8000, 'the signal in the detail pane');
 console.log(`detail: ${await js(`document.getElementById('detailSignals').textContent`)}`);
 await shot('signal-added');
-const p = await (await fetch(`${server}/api/profiles`)).json();
-const a = p.profiles.find((x) => x.active);
-console.log(`profile ${a.id}: ${a.signal_count} signal(s), provenance ${JSON.stringify(a.signals)}`);
-if (a.signal_count !== 1 || !a.signals['0x2E4/SteeringAngle']?.verified?.startsWith('PASS')) fail('the profile does not hold the verified signal');
+
+// identified signals, then a saved gauge
+await js(`document.querySelector('[data-view=signals]').click()`);
+await until(`[...document.querySelectorAll('#signalTable tbody tr')].some((r) => r.textContent.includes('SteeringAngle') && r.textContent.includes('PASS'))`, 5000, 'the signals view');
+console.log(`signals: ${await js(`[...document.querySelectorAll('#signalTable tbody tr')].map((r) => [...r.cells].slice(0, 6).map((c) => c.textContent.trim()).join(' · ')).join(' | ')`)}`);
+await shot('signals');
+await js(`[...document.querySelectorAll('#signalTable tbody tr')].find((r) => r.textContent.includes('SteeringAngle')).querySelector('button').click()`);
+await until(`!!document.querySelector('[data-gauge="0x2E4/SteeringAngle"] .gval') && document.querySelector('[data-gauge="0x2E4/SteeringAngle"] .gval').textContent !== '–'`, 5000, 'the gauge');
+console.log(`gauge: ${await js(`document.querySelector('[data-gauge="0x2E4/SteeringAngle"]').textContent`)}`);
+await shot('gauges');
+
+// everything stays in the browser: reload, and the profile, signal, gauge and recording are back
+await cdp('Page.reload');
+await until(`document.getElementById('log')?.textContent.includes('lab engine ready')`, 20000, 'the lab engine after reload');
+const after = await js(`document.getElementById('log').textContent`);
+console.log(`after reload: ${after.trim().split('\n').pop()}`);
+if (!/1 recordings restored; vehicle profile: Sim car/.test(after)) fail('profile or recording not restored');
+await js(`document.querySelector('[data-view=signals]').click()`);
+await until(`[...document.querySelectorAll('#signalTable tbody tr')].some((r) => r.textContent.includes('SteeringAngle') && r.textContent.includes('PASS'))`, 8000, 'the signal after reload');
+await js(`document.querySelector('[data-view=gauges]').click()`);
+await until(`!!document.querySelector('[data-gauge="0x2E4/SteeringAngle"]')`, 5000, 'the gauge after reload');
+const bridge = await js(`document.getElementById('bridgeStatus').textContent`);
+if (bridge !== 'off') fail(`the page talked to a server: bridge ${bridge}`);
 if (errors.length) fail(`page errors: ${errors.join(' | ')}`);
 console.log('PASS');
 cleanup();

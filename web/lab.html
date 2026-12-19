@@ -14,8 +14,41 @@
   #busStats { font: 12px ui-monospace, monospace; margin-left: auto; }
   #conn { margin: 0 14px; }
   #conn > summary { cursor: pointer; padding: 4px 0; }
-  main.ws { display: grid; grid-template-columns: minmax(420px, 1fr) minmax(420px, 1fr); gap: 12px; padding: 10px 14px; align-items: start; }
-  @media (max-width: 1000px) { main.ws { grid-template-columns: 1fr; } }
+  .adapter { display: flex; gap: 4px; }
+  .lab { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 12px; padding: 10px 14px; align-items: start; }
+  @media (max-width: 1200px) { .lab { grid-template-columns: 1fr; } }
+  .split { display: grid; grid-template-columns: minmax(400px, 1fr) minmax(400px, 1fr); gap: 12px; align-items: start; }
+  @media (max-width: 1500px) { .split { grid-template-columns: 1fr; } }
+  .tabs { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+  .tabs [role=tab] { padding: 5px 14px; border-radius: 6px; border: 1px solid #8886; background: transparent; color: inherit; font-weight: 600; cursor: pointer; }
+  .tabs [role=tab][aria-selected=true] { background: #7c3aed; color: white; border-color: #7c3aed; }
+  button.primary { background: #16a34a; color: white; border: 1px solid #16a34a; border-radius: 6px; padding: 5px 12px; font-weight: 600; cursor: pointer; margin-left: 12px; }
+  .small { font-size: 12px; }
+  #signalTable { width: 100%; border-collapse: collapse; font-size: 13px; }
+  #signalTable th { text-align: left; border-bottom: 1px solid #8886; padding: 3px 6px; }
+  #signalTable td { border-bottom: 1px solid #8882; padding: 3px 6px; }
+  #gaugeGrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+  .gcard { border: 1px solid #8886; border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .ghead { display: flex; gap: 6px; align-items: baseline; } .ghead select { margin-left: auto; }
+  .gval { font: 700 28px ui-monospace, monospace; text-align: center; } .grange { font-size: 11px; text-align: center; }
+  .dial { width: 100%; height: auto; } .dial path { fill: none; stroke-width: 9; stroke-linecap: round; }
+  .dial .track { stroke: #8883; } .dial .arc { stroke: #7c3aed; stroke-dasharray: 0 100; }
+  .dial .needle { stroke: CanvasText; stroke-width: 3; stroke-linecap: round; }
+  .gbar { height: 18px; border-radius: 9px; background: #8883; overflow: hidden; } .gfill { height: 100%; width: 0; background: #7c3aed; }
+  .trend { width: 100%; height: 70px; border: 1px solid #8883; border-radius: 4px; } .trend polyline { fill: none; stroke: #7c3aed; stroke-width: 2; vector-effect: non-scaling-stroke; }
+  #assistant { position: sticky; top: 64px; border: 2px solid #7c3aed55; border-radius: 8px; padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; max-height: calc(100vh - 84px); }
+  #assistant h2 { font-size: 15px; margin: 0; }
+  .arow { display: flex; gap: 6px; align-items: center; } #aiModel { flex: 1; min-width: 0; }
+  #chat { flex: 1; overflow: auto; min-height: 200px; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+  .msg { padding: 6px 8px; border-radius: 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .msg.user { background: #7c3aed22; align-self: flex-end; max-width: 90%; }
+  .msg.assistant { background: #8881; }
+  .msg.event { background: #0891b21a; font-size: 12px; }
+  .msg.tool { font: 11px ui-monospace, monospace; opacity: .7; padding: 2px 8px; }
+  .msg.tool details summary { cursor: pointer; }
+  .msg.error { color: #dc2626; }
+  #aiInput { width: 100%; box-sizing: border-box; resize: vertical; font: inherit; }
+  #aiForm { display: flex; flex-direction: column; gap: 4px; }
   .pane { border: 1px solid #8884; border-radius: 6px; padding: 8px; min-width: 0; }
   .pane h2 { font-size: 14px; margin: 0 0 6px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
   .tablewrap { max-height: 62vh; overflow: auto; }
@@ -47,21 +80,18 @@
   #history { font-size: 11px; border-collapse: collapse; }
   #history td { padding: 0 6px 0 0; }
   .histwrap { max-height: 22vh; overflow: auto; }
-  #assistant { margin: 0 14px 12px; border: 2px solid #7c3aed55; border-radius: 6px; padding: 8px 10px; }
-  #assistant > h2 { font-size: 15px; margin: 0 0 6px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
-  #wizStatus { font-weight: 600; } .wiz-done { color: #15803d; } .wiz-failed { color: #dc2626; }
+  #wizStatus { font-weight: 600; font-size: 13px; } .wiz-done { color: #15803d; } .wiz-failed { color: #dc2626; }
   dialog { border: 1px solid #8886; border-radius: 8px; max-width: 480px; }
   dialog form { display: grid; gap: 8px; } dialog label { display: grid; gap: 2px; font-size: 13px; }
   dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
   .err { color: #dc2626; font-size: 12px; min-height: 1em; }
-  #log { margin: 0 14px 14px; }
   fieldset { margin-bottom: 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   input[type=number] { width: 7em; }
   #prompt { display: none; padding: 14px; margin-bottom: 12px; border-radius: 6px; font-size: 18px; font-weight: 600; }
   #prompt.baseline { display: block; background: #2563eb22; border: 2px solid #2563eb; }
   #prompt.action { display: block; background: #16a34a22; border: 2px solid #16a34a; }
   #stats { font: 12px ui-monospace, monospace; }
-  #log { font: 12px/1.3 ui-monospace, monospace; height: 40vh; overflow: auto; border: 1px solid #8884; padding: 6px; white-space: pre; }
+  #log { font: 12px/1.3 ui-monospace, monospace; height: 30vh; overflow: auto; border: 1px solid #8884; padding: 6px; white-space: pre; }
   .ok { color: #16a34a; } .bad { color: #dc2626; }
   #refPanel { border: 2px solid #f59e0b; border-radius: 6px; padding: 10px; margin-bottom: 12px; }
   #refPanel input[type=range] { width: 100%; }
@@ -115,38 +145,26 @@
 <header>
   <h1>CAN Lab</h1>
   <label>Vehicle <select id="profileSel" aria-label="vehicle profile"></select></label>
-  <button id="profileNew" title="Create a vehicle profile: empty, a copy of the active one, or from a .dbc file">New…</button>
-  <button id="profileEdit" title="Edit the active profile's details">Details…</button>
-  <a id="profileExport" href="#" title="Download the active profile's DBC">Export .dbc</a>
+  <button id="profileNew" title="Create a vehicle profile: empty, a copy of the active one, or from a .dbc / profile file">New…</button>
+  <button id="profileEdit" title="Edit or delete the active profile">Details…</button>
+  <button id="profileExport" title="Download the active profile's DBC">Export .dbc</button>
+  <button id="profileExportJson" title="Download the whole profile: DBC, vehicle details, provenance, gauges">Export profile</button>
   <span id="profileInfo"></span>
   <span id="busStats"></span>
+  <span class="adapter"><button id="connect">Connect USB adapter…</button> <button id="simulate" title="A simulated car on a simulated adapter">Simulator</button> <button id="close" disabled>Close</button></span>
 </header>
 
-<main class="ws">
-  <section class="pane" aria-label="IDs on the bus">
-    <h2>IDs <span id="idCount" class="dim"></span>
-      <input id="idFilter" placeholder="filter: ID, message or signal" size="22">
-      <label class="dim"><input id="showMuted" type="checkbox"> show muted</label>
-      <button id="findSignal" style="margin-left:auto">Find a signal…</button></h2>
-    <div class="tablewrap">
-      <table id="idTable"><thead><tr><th>ID</th><th>message</th><th>Hz</th><th>DLC</th><th>payload</th><th title="changing bits: C counter/checksum, S continuous, E event">bits</th><th>profile</th><th title="mute">m</th></tr></thead><tbody></tbody></table>
-    </div>
-  </section>
-  <section class="pane" aria-label="Selected ID">
-    <h2 id="detailHead">Select an ID</h2>
-    <table id="heat" aria-label="bit heatmap: rows are bytes, columns bit 7 to bit 0"></table>
-    <small class="dim">Orange: how often a bit changes · hatched: counter/checksum · coloured frame: a signal of the profile · <span style="color:#dc2626">red dashes</span>: changing, not explained yet</small>
-    <div id="detailTodo" class="todo"></div>
-    <ul id="detailSignals"></ul>
-    <button id="findHere">Find a signal in this ID…</button>
-    <h2 style="margin-top:8px">Recent payloads</h2>
-    <div class="histwrap"><table id="history"></table></div>
-  </section>
-</main>
+<div class="lab">
+<div class="work">
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-view="traffic" aria-selected="true">Traffic</button>
+    <button role="tab" data-view="signals" aria-selected="false">Signals</button>
+    <button role="tab" data-view="gauges" aria-selected="false">Gauges</button>
+    <button id="findSignal" class="primary">Find a signal…</button>
+    <span id="wizStatus" role="status"></span> <button id="wizCancel" hidden>Cancel run</button>
+  </nav>
 
-<section id="assistant" aria-label="Assistant">
-  <h2>Assistant <span id="wizStatus" role="status">Use “Find a signal…” to extend the active profile, or ask the assistant (MCP).</span>
-    <button id="wizCancel" hidden>Cancel run</button></h2>
+  <section id="run" aria-label="Wizard run">
 <div id="prompt" role="status" aria-live="assertive"></div>
 
 <section id="refPanel" hidden aria-label="Reference input">
@@ -155,6 +173,7 @@
     <div id="refValue">0</div>
     <input id="refSlider" type="range" step="any" aria-label="reference value">
     <small>Track the real value continuously with the slider (keyboard arrows work too).</small>
+    <button id="refSweepDone" hidden>Done: analyse</button>
   </div>
   <div id="refGuided" hidden></div>
   <div id="refSteps" hidden></div>
@@ -192,16 +211,60 @@
   <div id="gauges"></div>
   <table id="liveTable"><thead><tr><th>ID</th><th>bits</th><th>order</th><th title="combined: values, moves and their starts/stops">score</th><th>R²</th><th title="correlation of the moves (d/dt): when and which way it changes">moves r</th><th>Spearman</th><th>lag s</th><th>factor</th><th>offset</th></tr></thead><tbody></tbody></table>
 </section>
+  </section>
 
-</section>
+  <section class="view" id="view-traffic" aria-label="Traffic">
+    <div class="split">
+      <section class="pane" aria-label="IDs on the bus">
+        <h2>IDs <span id="idCount" class="dim"></span>
+          <input id="idFilter" placeholder="filter: ID, message or signal" size="22">
+          <label class="dim"><input id="showMuted" type="checkbox"> show muted</label></h2>
+        <div class="tablewrap">
+          <table id="idTable"><thead><tr><th>ID</th><th>message</th><th>Hz</th><th>DLC</th><th>payload</th><th title="changing bits: C counter/checksum, S continuous, E event">bits</th><th>profile</th><th title="mute">m</th></tr></thead><tbody></tbody></table>
+        </div>
+      </section>
+      <section class="pane" aria-label="Selected ID">
+        <h2 id="detailHead">Select an ID</h2>
+        <table id="heat" aria-label="bit heatmap: rows are bytes, columns bit 7 to bit 0"></table>
+        <small class="dim">Orange: how often a bit changes · hatched: counter/checksum · coloured frame: a signal of the profile · <span style="color:#dc2626">red dashes</span>: changing, not explained yet</small>
+        <div id="detailTodo" class="todo"></div>
+        <ul id="detailSignals"></ul>
+        <button id="findHere">Find a signal in this ID…</button> <button id="askHere" title="Ask the assistant to explain this ID">Explain this ID</button>
+        <h2 style="margin-top:8px">Recent payloads</h2>
+        <div class="histwrap"><table id="history"></table></div>
+      </section>
+    </div>
+  </section>
 
-<details id="conn" open>
-<summary>Connection: adapter and server</summary>
+  <section class="view" id="view-signals" hidden aria-label="Identified signals">
+    <section class="pane">
+      <h2>Identified signals <span id="signalCount" class="dim"></span></h2>
+      <table id="signalTable"><thead><tr><th>signal</th><th>ID · message</th><th>field</th><th>scale</th><th>now</th><th>verification</th><th>found by</th><th></th></tr></thead><tbody></tbody></table>
+    </section>
+  </section>
+
+  <section class="view" id="view-gauges" hidden aria-label="Saved gauges">
+    <p id="gaugeEmpty" class="dim">No gauges saved for this vehicle yet: press <b>Gauge</b> on a signal (Signals tab), or ask the assistant.</p>
+    <div id="gaugeGrid"></div>
+  </section>
+</div>
+
+<aside id="assistant" aria-label="Assistant">
+  <h2>Assistant</h2>
+  <div class="arow"><select id="aiModel" aria-label="assistant model"></select> <button id="aiLoad">Load</button></div>
+  <div id="aiStatus" class="dim small">Runs on your GPU in this browser. The first load downloads the model (cached afterwards).</div>
+  <label class="small"><input id="aiNarrate" type="checkbox" checked> comment on “Find a signal” runs</label>
+  <div id="chat" role="log" aria-live="polite"></div>
+  <form id="aiForm"><textarea id="aiInput" rows="2" placeholder="Ask about the bus, an ID, a signal… (Enter to send)"></textarea>
+    <div class="arow"><button id="aiSend" value="send">Send</button> <button id="aiStop" type="button" hidden>Stop</button> <button id="aiClear" type="button" class="dim">Clear</button></div></form>
+</aside>
+</div>
+
+<details id="conn">
+<summary>Settings: adapter, recordings, optional MCP server, log</summary>
 <fieldset>
   <legend>Adapter</legend>
-  <button id="connect">Connect USB adapter…</button>
-  <button id="simulate">Use simulator</button>
-  <label><select id="bitrate">
+    <label><select id="bitrate">
     <option value="125000">125 kbit/s</option><option value="250000">250 kbit/s</option>
     <option value="500000" selected>500 kbit/s</option><option value="1000000">1 Mbit/s</option>
   </select></label>
@@ -209,18 +272,22 @@
   <label title="Passive sniffing: no ACKs, no transmissions. Untick only for OBD2/UDS reads on a parked vehicle or a bench node."><input id="listenOnly" type="checkbox" checked> listen-only</label>
   <label title="120 ohm on-board termination, if the adapter has it (needed on a bench bus)"><input id="termination" type="checkbox"> termination</label>
   <span id="busState"></span>
-  <button id="close" disabled>Close</button>
 </fieldset>
 
 <fieldset>
-  <legend>MCP server</legend>
-  <label>Bridge <input id="wsUrl" value="ws://127.0.0.1:8765/ws" size="28"></label>
-  <span id="bridgeStatus" class="bad">disconnected</span>
-  <a id="dbcLink" href="http://127.0.0.1:8765/api/dbc">Download .dbc</a>
-  <span id="stats"></span>
+  <legend>Recordings (in this browser)</legend>
+  <div id="recList" class="small"></div>
 </fieldset>
 
-
+<fieldset>
+  <legend>MCP server (optional)</legend>
+  <small>Only to let an external assistant work on the same bus: the lab mirrors frames to a running can_mcp_server.</small>
+  <label>Bridge <input id="wsUrl" value="ws://127.0.0.1:8765/ws" size="28"></label>
+  <button id="bridgeConnect">Mirror to server</button>
+  <span id="bridgeStatus" class="bad">off</span>
+  <span id="stats"></span>
+</fieldset>
+<div id="log" role="log" aria-live="polite"></div>
 </details>
 
 <dialog id="profileDlg" aria-label="New vehicle profile">
@@ -229,8 +296,8 @@
     <label>Name <input id="pfName" required placeholder="e.g. Golf 7 GTI 2016"></label>
     <div style="display:flex;gap:8px"><label>Make <input id="pfMake" size="10"></label><label>Model <input id="pfModel" size="10"></label><label>Year <input id="pfYear" size="5"></label></div>
     <label>Notes <input id="pfNotes" placeholder="bus, engine, where the adapter is connected…"></label>
-    <label>Start from <select id="pfFrom"><option value="empty">an empty DBC</option><option value="copy">a copy of the active profile</option><option value="file">a .dbc file</option></select></label>
-    <label id="pfFileRow" hidden>.dbc file <input id="pfFile" type="file" accept=".dbc,text/plain"></label>
+    <label>Start from <select id="pfFrom"><option value="empty">an empty DBC</option><option value="copy">a copy of the active profile</option><option value="file">a .dbc file</option><option value="json">a CAN Lab profile (.json export)</option></select></label>
+    <label id="pfFileRow" hidden>file <input id="pfFile" type="file" accept=".dbc,.json,text/plain,application/json"></label>
     <div id="pfError" class="err"></div>
     <div class="row"><button value="cancel" formnovalidate>Cancel</button><button value="ok">Create and use</button></div>
   </form>
@@ -242,7 +309,7 @@
     <label>Name <input id="peName" required></label>
     <div style="display:flex;gap:8px"><label>Make <input id="peMake" size="10"></label><label>Model <input id="peModel" size="10"></label><label>Year <input id="peYear" size="5"></label></div>
     <label>Notes <input id="peNotes"></label>
-    <div class="row"><button value="cancel" formnovalidate>Cancel</button><button value="ok">Save</button></div>
+    <div class="row"><button value="delete" formnovalidate style="margin-right:auto">Delete profile…</button><button value="cancel" formnovalidate>Cancel</button><button value="ok">Save</button></div>
   </form>
 </dialog>
 
@@ -263,7 +330,6 @@
   </form>
 </dialog>
 
-<div id="log" role="log" aria-live="polite"></div>
 
 <script type="module">
 // The WebUSB driver (gsusb-web) is loaded from ./gsusb-web/ (copy or symlink sdk/web there).
@@ -275,18 +341,69 @@ import { simVehicle, startSimVehicle } from './sim-vehicle.js';
 import { decodeCandidate } from './live-rank-core.js';
 import { GuidedReference } from './guided-ref.js';
 import { StepsReference } from './steps-ref.js';
-import { Workspace } from './workspace.js';
+import { Workspace, el } from './workspace.js';
 import { FollowReference } from './follow-ref.js';
+import { LabEngine } from './engine.js';
+import { Store, Profiles } from './store.js';
+import { Wizard, Recordings } from './wizard.js';
+import { Assistant, MODELS, wizardEventText } from './assistant.js';
 
 const $ = (id) => document.getElementById(id);
 // tests only (no UI): with the page's own simulator, the reference drives the simulated car
 // (scripts/*_e2e.mjs set window.labSimFollow = true)
 const simFollow = () => window.labSimFollow === true;
 const log = (msg) => { $('log').textContent += `${new Date().toISOString().slice(11, 23)}  ${msg}\n`; $('log').scrollTop = 1e9; };
-// the lab workspace talks to the same server as the bridge (HTTP API next to /ws)
-const workspace = new Workspace({ base: () => $('wsUrl').value.replace(/^ws/, 'http').replace(/\/ws$/, ''), log });
-workspace.start();
-let dev, bridge, stopSim, countdown, sweepTimer, refSent = 0;
+let dev, bridge, stopSim, countdown, sweepTimer, refSent = 0, channel = null;
+
+// --- the lab: engine (wasm in a worker), browser storage, profiles, recordings, wizard, assistant ---
+const engine = new LabEngine();
+const store = new Store();
+const profiles = new Profiles(store, engine);
+const recordings = new Recordings(store, engine);
+let stopReference = null;
+const wizard = new Wizard({ engine, profiles, recordings, ui: {
+  startReference: (ev, onFinished) => showReferencePanel(ev, onFinished),
+  showScales: (ev, onChoose) => showScaleOptions(ev, onChoose),
+  stopReference: () => stopReference?.(),
+} });
+const workspace = new Workspace({ engine, profiles, recordings, wizard, log });
+const assistant = new Assistant({
+  engine, profiles, recordings,
+  actions: {
+    selectId: (id) => { workspace.show('traffic'); workspace.select(id); },
+    pinGauge: (key, style) => workspace.pinGauge(key, style),
+    startWizard: (o) => wizard.start(o),
+    state: () => ({ profile: profiles.active ? `${profiles.active.name} (${[profiles.active.make, profiles.active.model, profiles.active.year].filter(Boolean).join(' ')})` : null,
+      selected: workspace.selected, wizard: wizard.run ? `${wizard.run.stage} (${wizard.run.name})` : null }),
+  },
+  onMessage: (m) => chatMessage(m),
+  onStatus: (t) => { $('aiStatus').textContent = t; },
+});
+(async () => {
+  try {
+    await engine.ready;
+    const n = await recordings.loadAll();
+    await profiles.init();
+    workspace.start();
+    renderRecordings();
+    log(`lab engine ready (wasm)${n ? `, ${n} recordings restored` : ''}; vehicle profile: ${profiles.active?.name ?? 'none'}`);
+    if (!profiles.active && !(await profiles.list()).length) $('wizStatus').textContent = 'Start by creating a vehicle profile (New…), then connect the adapter.';
+  } catch (e) {
+    log(`lab engine failed: ${e.message}`);
+    $('busStats').textContent = `engine failed: ${e.message}`;
+  }
+})();
+wizard.on((ev) => {
+  if (['done', 'failed', 'choose'].includes(ev.stage)) renderRecordings();
+  if (['done', 'failed', 'cancelled'].includes(ev.stage)) {
+    // the run is over: its work area closes, the status line and the views carry the result
+    stopLive();
+    $('scalePanel').hidden = true;
+    $('livePanel').hidden = true;
+  }
+  const text = wizardEventText(ev);
+  if (text && assistant.loaded && $('aiNarrate').checked) assistant.ask(text, { event: true });
+});
 
 // --- live ranking (live-rank-worker.js: WebGPU or JS scorer off the main thread) ---
 const live = {
@@ -309,7 +426,7 @@ live.batch = newBatch();
 $('gauges').addEventListener('pointerenter', () => { live.hover = true; });
 $('gauges').addEventListener('pointerleave', () => { live.hover = false; renderRanking(); });
 const liveDetector = {
-  matches: (f) => !f.isError && !f.isRtr,
+  matches: (f) => !f.isError && !f.isRtr && !f.isEcho,
   onDetect: (f, ch) => {
     const b = live.batch;
     const chIdx = ch?.index ?? 0;
@@ -327,7 +444,8 @@ function flushLive() {
   const b = live.batch;
   if (!b.n) return;
   const m = { type: 'frames', t: b.t.slice(0, b.n), id: b.id.slice(0, b.n), ch: b.ch.slice(0, b.n), len: b.len.slice(0, b.n), data: b.data.slice(0, b.n * 64) };
-  live.worker.postMessage(m, [m.t.buffer, m.id.buffer, m.ch.buffer, m.len.buffer, m.data.buffer]);
+  engine.push({ t: m.t.slice(), id: m.id.slice(), ch: m.ch.slice(), len: m.len.slice(), data: m.data.slice() });
+  if (live.running) live.worker.postMessage(m, [m.t.buffer, m.id.buffer, m.ch.buffer, m.len.buffer, m.data.buffer]);
   b.n = 0;
 }
 setInterval(flushLive, 100);
@@ -396,6 +514,7 @@ function fillCard(card, lead) {
   card.el.querySelector('.tag').textContent = `${c.id} · ${c.byte_order === 'big_endian' ? 'Motorola' : 'Intel'} ${c.is_signed ? 's' : 'u'}${c.length} @ bit ${c.start_bit}`;
   card.el.querySelector('.sub').textContent = `R² ${c.r2.toFixed(3)} · lag ${c.lag_s >= 0 ? '+' : ''}${c.lag_s.toFixed(1)} s · ×${c.factor.toPrecision(3)} ${c.offset >= 0 ? '+' : '−'} ${Math.abs(c.offset).toPrecision(3)}`;
   const btn = card.el.querySelector('button');
+  btn.hidden = !bridge; // "This one" hands a field to an external assistant over the MCP server
   btn.disabled = !bridge || live.picked.has(k);
   btn.textContent = live.picked.has(k) ? 'Sent to the assistant' : 'This one';
 }
@@ -503,7 +622,7 @@ function simDriver(ev, st) {
   };
 }
 
-function showScaleOptions(ev) {
+function showScaleOptions(ev, onChoose) {
   $('scalePanel').hidden = false;
   for (const w of ev.warnings ?? []) log(`check: ${w}`);
   $('scaleTitle').textContent = `${ev.can_id} · ${ev.field}${ev.name ? ` · ${ev.name}` : ''}${ev.quantity ? ` · as ${ev.quantity.replaceAll('_', ' ')}` : ''}`;
@@ -527,11 +646,13 @@ function showScaleOptions(ev) {
     btn.textContent = 'Use this';
     btn.onclick = () => {
       const name = ev.name || $('liveName').value.trim() || undefined;
-      if (!bridge?.sendPick({ kind: 'scale', recording: ev.recording, can_id: ev.can_id, start_bit: ev.start_bit, length: ev.length,
+      if (onChoose) {
+        onChoose(o);
+      } else if (!bridge?.sendPick({ kind: 'scale', recording: ev.recording, can_id: ev.can_id, start_bit: ev.start_bit, length: ev.length,
         byte_order: ev.byte_order, is_signed: ev.is_signed, factor: o.factor, offset: o.offset, unit: o.unit, name })) return log('choice not sent: the bridge is disconnected');
       for (const c of $('scaleCards').children) { c.classList.remove('chosen'); c.querySelector('button').disabled = true; }
       card.classList.add('chosen');
-      btn.textContent = 'Chosen: sent to the assistant';
+      btn.textContent = onChoose ? 'Chosen' : 'Chosen: sent to the assistant';
       log(`scale chosen for ${ev.can_id}: ×${o.factor} ${o.offset ? `offset ${o.offset}` : ''} ${o.unit}`);
     };
     card.append(head, table, seen, btn);
@@ -539,7 +660,9 @@ function showScaleOptions(ev) {
   }));
 }
 
-function showReferencePanel(ev) {
+/** The reference input of a recording: the wizard's own runs (origin 'local': references go to the
+ * lab engine, `onFinished` when the pattern is over) or an MCP server's (references to the bridge). */
+function showReferencePanel(ev, onFinished) {
   clearInterval(sweepTimer);
   stopLive();
   if (ev.state !== 'started') {
@@ -558,8 +681,21 @@ function showReferencePanel(ev) {
   live.guided = null;
   live.steps = null;
   live.follow = null;
-  const count = () => { $('refCount').textContent = `${refSent} reference samples sent`; };
-  const send = (kind, value) => { if (bridge?.sendReference(kind, value)) refSent++; count(); };
+  const local = ev.origin === 'local';
+  const count = () => { $('refCount').textContent = `${refSent} reference samples`; };
+  // one clock for frames and references: the page's (performance.now), in microseconds
+  const ref = (kind, value, tMs, label) => {
+    if (local) { engine.call('add_reference', { kind, value, t_us: tMs * 1000, label }).catch((e) => log(`reference: ${e.message}`)); return true; }
+    return bridge?.sendReferenceAt(kind, value, tMs, label) ?? false;
+  };
+  const send = (kind, value) => { if (ref(kind, value, performance.now())) refSent++; count(); };
+  const finish = () => {
+    if (local) { onFinished?.(); $('refPanel').hidden = true; clearInterval(sweepTimer); stopLive(); live.follow = live.steps = live.guided = null; return true; }
+    return bridge?.sendGuidedDone(ev.recording) ?? false;
+  };
+  stopReference = () => { clearInterval(sweepTimer); stopLive(); live.follow = live.steps = live.guided = null; $('refPanel').hidden = true; };
+  $('refSweepDone').hidden = !local;
+  $('refSweepDone').onclick = () => finish();
   if (ev.mode === 'follow') {
     $('refGuided').hidden = false;
     let doneAt = null;
@@ -567,16 +703,16 @@ function showReferencePanel(ev) {
     const f = new FollowReference($('refGuided'), { steps: ev.steps, min: ev.min ?? 0, max: ev.max ?? 100, unit: ev.unit, visual: ev.visual, settle_s: ev.settle_s }, {
       // the live ranking gets what the server gets: the measured holds, gaps for the moves
       onSample: (tMs, v) => {
-        if (bridge?.sendReferenceAt('value', v, tMs)) refSent++;
+        if (ref('value', v, tMs)) refSent++;
         live.worker.postMessage({ type: 'ref', t: tMs / 1000, v });
         count();
       },
       onGap: (tMs) => {
-        bridge?.sendReferenceAt('value', null, tMs);
+        ref('value', null, tMs);
         live.worker.postMessage({ type: 'ref', t: tMs / 1000, v: null });
       },
-      onMark: (tMs, label) => { bridge?.sendReferenceAt('event', null, tMs, label); log(label); },
-      onAnchor: (tMs, v, label) => { bridge?.sendReferenceAt('anchor', v, tMs, label); },
+      onMark: (tMs, label) => { ref('event', null, tMs, label); log(label); },
+      onAnchor: (tMs, v, label) => { ref('anchor', v, tMs, label); },
       onLive: (tMs, v) => {
         live.refNow = v;
         if (simFollow() && stopSim) {
@@ -600,7 +736,7 @@ function showReferencePanel(ev) {
       f.tick(now);
       if (doneAt !== null && now - doneAt > 1500) {
         doneAt = null;
-        if (bridge?.sendGuidedDone(ev.recording)) log(`follow done: recording ${ev.recording} handed to the assistant`);
+        if (finish()) log(`follow done: recording ${ev.recording} ${local ? 'analysed' : 'handed to the assistant'}`);
       }
     }, 50);
     log(`follow: ${f.steps.map((x) => x.say).join(' → ')}`);
@@ -612,16 +748,16 @@ function showReferencePanel(ev) {
       onSample: (tMs, v, backfill) => {
         if (backfill) return; // a guessed ramp: neither the server nor the live ranking use it
         live.refNow = v;
-        if (bridge?.sendReferenceAt('value', v, tMs)) refSent++;
+        if (ref('value', v, tMs)) refSent++;
         live.worker.postMessage({ type: 'ref', t: tMs / 1000, v });
         count();
       },
       onGap: (tMs) => {
-        bridge?.sendReferenceAt('value', null, tMs);
+        ref('value', null, tMs);
         live.worker.postMessage({ type: 'ref', t: tMs / 1000, v: null });
       },
-      onMark: (tMs, label) => { bridge?.sendReferenceAt('event', null, tMs, label); },
-      onAnchor: (tMs, v, label) => { bridge?.sendReferenceAt('anchor', v, tMs, label); },
+      onMark: (tMs, label) => { ref('event', null, tMs, label); },
+      onAnchor: (tMs, v, label) => { ref('anchor', v, tMs, label); },
       onDone: () => { doneAt = performance.now(); },
     });
     live.steps = st;
@@ -632,7 +768,7 @@ function showReferencePanel(ev) {
       driver?.(now);
       if (doneAt !== null && now - doneAt > 1500) {
         doneAt = null;
-        if (bridge?.sendGuidedDone(ev.recording)) log(`steps done: recording ${ev.recording} handed to the assistant`);
+        if (finish()) log(`steps done: recording ${ev.recording} ${local ? 'analysed' : 'handed to the assistant'}`);
       }
     }, 50);
     log(`steps: ${st.steps.map((x) => x.say).join(' → ')}`);
@@ -650,7 +786,7 @@ function showReferencePanel(ev) {
       if (v === null) return;
       if (g.done && !doneSent && g.elapsed(now) >= g.endT + 3) {
         // the pattern is over and the slowest follower (3 s, the lag searched) has caught up
-        doneSent = bridge?.sendGuidedDone(ev.recording) ?? false;
+        doneSent = finish();
         if (doneSent) log(`pattern done: recording ${ev.recording} handed to the assistant`);
       }
       live.refNow = v;
@@ -722,9 +858,8 @@ function showPrompt(ev) {
 }
 
 function onEvent(ev) {
-  workspace.onEvent(ev);
   if (ev.type === 'capture') showPrompt(ev);
-  else if (ev.type === 'reference_ui') showReferencePanel(ev);
+  else if (ev.type === 'reference_ui') showReferencePanel({ ...ev, origin: 'server' });
   else if (ev.type === 'transmit') log(`transmit request: ${ev.frames.map((f) => `${f.id}#${f.data}`).join(' ')}`);
   else if (ev.type === 'dbc') log(`DBC ${ev.state}${ev.signal ? `: ${ev.signal} on ${ev.can_id}` : ''}`);
   else if (ev.type === 'pick' && ev.kind === 'scale') log(`scale choice #${ev.seq} received by the server: ${ev.can_id} ×${ev.factor} offset ${ev.offset} ${ev.unit ?? ''}`);
@@ -755,23 +890,22 @@ async function bringUp(openPromise, sim) {
     }
     await ch.start({ listenOnly });
     log(`opened ${dev.usb.productName ?? 'adapter'} @ ${bitrate} bit/s, ${listenOnly ? 'listen-only' : 'normal'} mode, hw timestamps ${ch.hwTs ? 'on' : 'off'}`);
-    const wsUrl = $('wsUrl').value;
-    $('dbcLink').href = wsUrl.replace(/^ws/, 'http').replace(/\/ws$/, '/api/dbc');
-    bridge = new CanLabBridge({
-      url: wsUrl, bitrate, mode: listenOnly ? 'listen_only' : 'normal', onEvent,
-      onStatus: (s) => { $('bridgeStatus').textContent = s; $('bridgeStatus').className = s === 'connected' ? 'ok' : 'bad'; },
-      onBusState: (st) => {
-        $('busState').textContent = `${st.state} (rx ${st.rxerr} / tx ${st.txerr})`;
-        $('busState').className = st.state === 'ERROR_ACTIVE' ? 'ok' : 'bad';
-      },
-    });
-    bridge.attach(ch, { device: dev.usb.productName });
-    bridge.connect();
+    channel = ch;
+    if (typeof ch.getState === 'function' && (ch.feature ?? 0) & (1 << 13)) {
+      clearInterval(bringUp.stateTimer);
+      bringUp.stateTimer = setInterval(async () => {
+        try {
+          const st = await ch.getState();
+          $('busState').textContent = `${st.name} (rx ${st.rxerr} / tx ${st.txerr})`;
+          $('busState').className = st.name === 'ERROR_ACTIVE' ? 'ok' : 'bad';
+        } catch { /* stopped */ }
+      }, 1000);
+    }
+    if (bridge) bridge.attach(ch, { device: dev.usb.productName });
     live.worker.postMessage({ type: 'clear' });
     ch.addDetector(liveDetector);
-    if (sim) {
-    }
     $('close').disabled = false;
+    $('connect').disabled = $('simulate').disabled = true;
   } catch (e) {
     log(`error: ${e.message}`);
   }
@@ -793,9 +927,12 @@ $('close').onclick = async () => {
   stopSim?.();
   stopSim = null;
   clearInterval(sweepTimer);
-  bridge?.close();
+  clearInterval(bringUp.stateTimer);
+  bridge?.detach();
+  channel = null;
   await dev?.close();
   $('close').disabled = true;
+  $('connect').disabled = $('simulate').disabled = false;
   log('closed');
 };
 
@@ -803,6 +940,98 @@ $('close').onclick = async () => {
 setInterval(() => {
   if (bridge) $('stats').textContent = `sent ${bridge.sent} frames, dropped ${bridge.dropped}`;
 }, 500);
+
+// --- optional: mirror the bus to an MCP server, so an external assistant can work on it too ---
+$('bridgeConnect').onclick = () => {
+  if (bridge) {
+    bridge.close();
+    bridge = null;
+    $('bridgeConnect').textContent = 'Mirror to server';
+    $('bridgeStatus').textContent = 'off';
+    $('bridgeStatus').className = 'bad';
+    return;
+  }
+  bridge = new CanLabBridge({
+    url: $('wsUrl').value, bitrate: Number($('bitrate').value), mode: $('listenOnly').checked ? 'listen_only' : 'normal', onEvent,
+    onStatus: (st) => { $('bridgeStatus').textContent = st; $('bridgeStatus').className = st === 'connected' ? 'ok' : 'bad'; },
+  });
+  if (channel) bridge.attach(channel, { device: dev?.usb?.productName });
+  bridge.connect();
+  $('bridgeConnect').textContent = 'Stop mirroring';
+};
+
+// --- recordings kept in this browser ---
+async function renderRecordings() {
+  const list = (await recordings.list()).sort((a, b) => b.at - a.at);
+  $('recList').replaceChildren(...(list.length ? list.map((r) => el('div', {},
+    el('span', { class: 'mono' }, r.name), ` · ${r.info ? `${r.info.duration_s.toFixed(1)} s, ${r.info.frames} frames` : ''} · ${r.purpose ?? ''} `,
+    el('button', { onclick: async () => { const b = await recordings.bytes(r.name); const a = el('a', { href: URL.createObjectURL(new Blob([b])), download: `${r.name}.canrec` }); a.click(); } }, 'Export'), ' ',
+    el('button', { onclick: async () => { if (confirm(`Delete recording ${r.name}?`)) { await recordings.remove(r.name); renderRecordings(); } } }, 'Delete'))) : [el('span', { class: 'dim' }, 'none yet')]),
+  el('label', {}, 'Import a .canrec: ', el('input', { type: 'file', accept: '.canrec', onchange: async (e) => {
+    const f = e.target.files[0];
+    if (!f) return;
+    try {
+      const info = await engine.loadRecording(new Uint8Array(await f.arrayBuffer()));
+      await recordings.save(info.name, { purpose: 'imported' });
+      renderRecordings();
+      log(`recording ${info.name} imported`);
+    } catch (err) { log(`import: ${err.message}`); }
+  } })));
+}
+
+// --- the assistant panel ---
+const savedModel = localStorage.getItem('canlab.model');
+$('aiModel').replaceChildren(...MODELS.map((m) => el('option', { value: m.id, selected: m.id === savedModel }, m.label)));
+$('aiLoad').onclick = async () => {
+  $('aiLoad').disabled = true;
+  try {
+    if (assistant.loaded) await assistant.unload();
+    localStorage.setItem('canlab.model', $('aiModel').value);
+    await assistant.load($('aiModel').value);
+    $('aiLoad').textContent = 'Reload';
+    if (!assistant.history.length) chatMessage({ role: 'assistant', text: 'Ready. Ask me about the bus, an ID or a signal, or say what you want to find (for example: "find the steering angle").' });
+  } catch (e) {
+    $('aiStatus').textContent = `could not load: ${e.message}`;
+  } finally {
+    $('aiLoad').disabled = false;
+  }
+};
+if (localStorage.getItem('canlab.autoload') === '1' && savedModel) $('aiLoad').click();
+$('aiForm').onsubmit = (e) => {
+  e.preventDefault();
+  const text = $('aiInput').value.trim();
+  if (!text) return;
+  if (!assistant.loaded) { $('aiStatus').textContent = 'Load the model first (it runs on your GPU).'; return; }
+  localStorage.setItem('canlab.autoload', '1');
+  $('aiInput').value = '';
+  $('aiStop').hidden = false;
+  assistant.ask(text).finally(() => { $('aiStop').hidden = !assistant.busy; });
+};
+$('aiInput').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('aiForm').requestSubmit(); } };
+$('aiStop').onclick = () => assistant.stop();
+$('aiClear').onclick = () => { assistant.reset(); $('chat').replaceChildren(); };
+$('askHere').onclick = () => {
+  if (!workspace.selected) return;
+  if (!assistant.loaded) { $('aiStatus').textContent = 'Load the model first (it runs on your GPU).'; return; }
+  assistant.ask(`Explain ${workspace.selected}: what its changing bits probably are, and what I could do next to identify them.`);
+};
+
+function chatMessage(m) {
+  if (m.role === 'tool') {
+    const d = el('div', { class: 'msg tool' }, el('details', {}, el('summary', {}, `⚙ ${m.name}(${Object.entries(m.args ?? {}).map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(', ')})`), m.text));
+    $('chat').append(d);
+    $('chat').scrollTop = 1e9;
+    return null;
+  }
+  const div = el('div', { class: `msg ${m.role}` }, m.role === 'event' ? m.text.replace(/^\[Lab event\] /, '').replace(/ (Briefly|In two sentences)[\s\S]*$/, '') : m.text);
+  $('chat').append(div);
+  $('chat').scrollTop = 1e9;
+  return { update: (text, { done } = {}) => {
+    div.textContent = text || (done ? '' : '…');
+    if (done && !text) div.remove();
+    $('chat').scrollTop = 1e9;
+  } };
+}
 </script>
 </body>
 </html>

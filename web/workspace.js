@@ -1,20 +1,18 @@
-// The lab workspace: vehicle profiles (a DBC plus details), the live ID table, the per-ID bit
-// heatmap with the profile's signals drawn over it, recent payloads and decoded values, and the
-// "find a signal" wizard that extends the active profile. Data comes from the MCP server's HTTP
-// API (the bridge feeds it the bus): /api/bus, /api/heatmap, /api/layout, /api/profiles*,
-// /api/wizard*. No framework: plain DOM, polled.
-//
-//   const ws = new Workspace({ base: () => 'http://127.0.0.1:8765', log });
-//   ws.start(); ws.onEvent(ev);   // bridge events: dbc / profile / wizard / recording
+// The lab workspace, all in the browser: vehicle profiles (a DBC plus details, provenance and
+// saved gauges, in IndexedDB), the live traffic views (ID table, per-ID bit heatmap with the
+// profile's signals drawn over it, payload history), the identified signals with their
+// verification, the saved gauges, and the "find a signal" dialog. Data comes from the lab engine
+// (wasm in a worker, engine.js). Plain DOM, polled.
 
 const PALETTE = ['#7c3aed', '#0891b2', '#16a34a', '#d97706', '#db2777', '#2563eb', '#65a30d', '#9333ea'];
 const CLASS_NAME = { '.': 'static', C: 'counter / checksum', S: 'continuous', E: 'event' };
 
 const $ = (id) => document.getElementById(id);
-const el = (tag, props = {}, ...kids) => {
-  const e = document.createElement(tag);
+export const el = (tag, props = {}, ...kids) => {
+  const e = document.createElementNS(tag === 'svg' || props.svg ? 'http://www.w3.org/2000/svg' : 'http://www.w3.org/1999/xhtml', tag);
   for (const [k, v] of Object.entries(props)) {
-    if (k === 'class') e.className = v;
+    if (k === 'svg') continue;
+    if (k === 'class') e.setAttribute('class', v);
     else if (k === 'dataset') Object.assign(e.dataset, v);
     else if (k.startsWith('on')) e[k] = v;
     else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? '' : v);
@@ -22,145 +20,158 @@ const el = (tag, props = {}, ...kids) => {
   e.append(...kids.flat().filter((x) => x !== null && x !== undefined && x !== false));
   return e;
 };
+const svg = (tag, props = {}, ...kids) => el(tag, { ...props, svg: true }, ...kids);
+const fmt = (v) => (!Number.isFinite(v) ? '–' : Math.abs(v) >= 1000 ? v.toFixed(0) : Math.abs(v) >= 100 ? v.toFixed(1) : Number(v.toPrecision(4)).toString());
+
+function download(name, data, type = 'text/plain') {
+  const a = el('a', { href: URL.createObjectURL(new Blob([data], { type })), download: name });
+  document.body.append(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
 
 export class Workspace {
-  constructor({ base, log = () => {} }) {
-    this.base = base;
-    this.log = log;
+  constructor({ engine, profiles, recordings, wizard, log = () => {} }) {
+    Object.assign(this, { engine, profiles, recordings, wizard, log });
     this.selected = null; // id label, e.g. "0x2E4"
-    this.layout = { messages: [], profile: null };
-    this.profiles = [];
+    this.layout = { messages: [] };
     this.bus = null;
+    this.values = {};
     this.prevData = new Map(); // id -> [bytes] of the last poll, for change highlighting
     this.changedAt = new Map(); // id -> per-byte last change time (ms)
-    this.timers = [];
-    this.busy = false;
+    this.seen = new Map(); // signal key -> [min, max] observed this session (gauge ranges)
+    this.trends = new Map(); // signal key -> [[t, v]] (trend gauges)
+    this.listeners = new Set();
   }
 
-  async api(path, body) {
-    const r = await fetch(`${this.base()}${path}`, body === undefined ? {} : {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-    });
-    const t = await r.text();
-    const v = t ? JSON.parse(t) : {};
-    if (!r.ok) throw new Error(v.error ?? `${r.status}`);
-    return v;
-  }
+  onSelect(fn) { this.listeners.add(fn); }
 
   start() {
     this.#wireProfileBar();
     this.#wireWizard();
+    this.#wireViews();
     $('idFilter').oninput = () => this.#renderTable();
     $('showMuted').onchange = () => this.#renderTable();
-    this.refreshProfiles();
+    this.profiles.onChange(() => { this.renderProfiles(); this.refreshLayout(); });
+    this.wizard.on((ev) => this.#wizardEvent(ev));
+    this.renderProfiles();
     this.refreshLayout();
-    this.timers.push(setInterval(() => this.#pollBus(), 500));
-    this.timers.push(setInterval(() => this.#pollDetail(), 300));
+    setInterval(() => this.#pollBus(), 500);
+    setInterval(() => this.#pollDetail(), 300);
+    setInterval(() => this.#pollValues(), 100);
     this.#pollBus();
-  }
-
-  onEvent(ev) {
-    if (ev.type === 'dbc' || ev.type === 'profile') {
-      this.refreshLayout();
-      this.refreshProfiles();
-    } else if (ev.type === 'wizard') this.#wizardEvent(ev);
   }
 
   // --- profiles ---
 
-  async refreshProfiles() {
-    try {
-      const r = await this.api('/api/profiles');
-      this.profiles = r.profiles;
-      const sel = $('profileSel');
-      sel.replaceChildren(el('option', { value: '' }, '— no profile —'),
-        ...r.profiles.map((p) => el('option', { value: p.id, selected: p.active }, `${p.name}${p.year ? ` (${p.year})` : ''} · ${p.signal_count} signals`)));
-      sel.value = r.active ?? '';
-      const a = r.profiles.find((p) => p.active);
-      $('profileInfo').textContent = a ? [a.make, a.model, a.year].filter(Boolean).join(' ') + (a.notes ? ` — ${a.notes}` : '') : 'Choose or create a vehicle profile: its DBC decodes the bus and the wizard extends it.';
-      $('profileExport').href = a ? `${this.base()}/api/profiles/dbc?id=${encodeURIComponent(a.id)}` : '#';
-      $('profileExport').toggleAttribute('aria-disabled', !a);
-    } catch (e) {
-      $('profileInfo').textContent = `profiles unavailable: ${e.message}`;
-    }
+  async renderProfiles() {
+    const list = await this.profiles.list();
+    const a = this.profiles.active;
+    const count = (p) => (p.dbc?.match(/^ SG_ /gm) ?? []).length;
+    $('profileSel').replaceChildren(el('option', { value: '' }, '— no vehicle profile —'),
+      ...list.map((p) => el('option', { value: p.id, selected: p.id === a?.id }, `${p.name}${p.year ? ` (${p.year})` : ''} · ${count(p)} signals`)));
+    $('profileSel').value = a?.id ?? '';
+    $('profileInfo').textContent = a ? [a.make, a.model, a.year].filter(Boolean).join(' ') + (a.notes ? ` — ${a.notes}` : '')
+      : 'Choose or create a vehicle profile: its DBC decodes the bus and the wizard extends it.';
+    for (const id of ['profileEdit', 'profileExport', 'profileExportJson']) $(id).disabled = !a;
+    if (a && $('wizStatus').textContent.startsWith('Start by creating')) $('wizStatus').textContent = '';
   }
 
   async refreshLayout() {
     try {
-      this.layout = await this.api('/api/layout');
+      this.layout = await this.engine.call('layout');
       this.#renderTable();
       this.#renderDetail(this.lastHeat);
-    } catch { /* server down: the bus poll reports it */ }
+      this.#renderSignals();
+      this.#renderGauges();
+    } catch (e) { this.log(`layout: ${e.message}`); }
   }
 
   #wireProfileBar() {
     $('profileSel').onchange = async (e) => {
-      try {
-        const r = await this.api('/api/profiles/active', { id: e.target.value || null });
-        this.log(`profile ${e.target.value || '(none)'} active: ${r.dbc_signals} signals`);
-      } catch (err) { this.log(`profile: ${err.message}`); }
-      this.refreshProfiles();
-      this.refreshLayout();
+      try { await this.profiles.activate(e.target.value || null); this.log(`vehicle profile: ${this.profiles.active?.name ?? '(none)'}`); } catch (err) { this.log(`profile: ${err.message}`); }
     };
     $('profileNew').onclick = () => {
       $('profileForm').reset();
-      $('pfFrom').value = this.profiles.some((p) => p.active) ? 'copy' : 'empty';
+      $('pfError').textContent = '';
+      $('pfFrom').value = this.profiles.active ? 'copy' : 'empty';
+      $('pfFileRow').hidden = true;
       $('profileDlg').showModal();
     };
-    $('pfFrom').onchange = () => { $('pfFileRow').hidden = $('pfFrom').value !== 'file'; };
+    $('pfFrom').onchange = () => { $('pfFileRow').hidden = !['file', 'json'].includes($('pfFrom').value); };
     $('profileForm').onsubmit = async (e) => {
       e.preventDefault();
       if (e.submitter?.value === 'cancel') return $('profileDlg').close();
-      const body = { name: $('pfName').value, make: $('pfMake').value, model: $('pfModel').value, year: $('pfYear').value, notes: $('pfNotes').value };
+      const details = { name: $('pfName').value, make: $('pfMake').value, model: $('pfModel').value, year: $('pfYear').value, notes: $('pfNotes').value };
       try {
-        if ($('pfFrom').value === 'file') {
+        const from = $('pfFrom').value;
+        if (from === 'file' || from === 'json') {
           const f = $('pfFile').files[0];
-          if (!f) throw new Error('choose a .dbc file');
-          body.dbc_text = await f.text();
-        } else if ($('pfFrom').value === 'copy') {
-          body.from = this.profiles.find((p) => p.active)?.id;
+          if (!f) throw new Error('choose a file');
+          const text = await f.text();
+          if (from === 'json') await this.profiles.importJson(text);
+          else await this.profiles.create(details, { from: 'file', dbcText: text });
+        } else {
+          await this.profiles.create(details, { from });
         }
-        const r = await this.api('/api/profiles', body);
-        this.log(`profile ${r.id} created and active (${r.dbc_signals} signals)`);
+        this.log(`profile ${this.profiles.active.name} created and active`);
         $('profileDlg').close();
-        this.refreshProfiles();
-        this.refreshLayout();
       } catch (err) {
         $('pfError').textContent = err.message;
       }
     };
     $('profileEdit').onclick = () => {
-      const a = this.profiles.find((p) => p.active);
+      const a = this.profiles.active;
       if (!a) return;
       $('peName').value = a.name; $('peMake').value = a.make; $('peModel').value = a.model; $('peYear').value = a.year; $('peNotes').value = a.notes;
       $('profileEditDlg').showModal();
     };
     $('profileEditForm').onsubmit = async (e) => {
       e.preventDefault();
-      if (e.submitter?.value !== 'cancel') {
-        const a = this.profiles.find((p) => p.active);
-        try {
-          await this.api('/api/profiles/details', { id: a.id, name: $('peName').value, make: $('peMake').value, model: $('peModel').value, year: $('peYear').value, notes: $('peNotes').value });
-        } catch (err) { this.log(`profile: ${err.message}`); }
-        this.refreshProfiles();
+      const a = this.profiles.active;
+      if (e.submitter?.value === 'delete') {
+        if (a && confirm(`Delete the vehicle profile "${a.name}" from this browser? Export it first if you want to keep it.`)) await this.profiles.remove(a.id);
+      } else if (e.submitter?.value !== 'cancel') {
+        await this.profiles.updateDetails({ name: $('peName').value, make: $('peMake').value, model: $('peModel').value, year: $('peYear').value, notes: $('peNotes').value });
       }
       $('profileEditDlg').close();
     };
+    $('profileExport').onclick = async () => {
+      const a = this.profiles.active;
+      if (!a) return;
+      const { text } = await this.engine.call('export_dbc');
+      download(`${a.id}.dbc`, text);
+    };
+    $('profileExportJson').onclick = () => {
+      const a = this.profiles.active;
+      if (a) download(`${a.id}.canlab.json`, this.profiles.exportJson(), 'application/json');
+    };
+  }
+
+  // --- views (tabs) ---
+
+  #wireViews() {
+    for (const b of document.querySelectorAll('[data-view]')) {
+      b.onclick = () => this.show(b.dataset.view);
+    }
+  }
+
+  show(view) {
+    for (const b of document.querySelectorAll('[data-view]')) b.setAttribute('aria-selected', b.dataset.view === view);
+    for (const v of document.querySelectorAll('.view')) v.hidden = v.id !== `view-${view}`;
+    if (view === 'signals') this.#renderSignals();
+    if (view === 'gauges') this.#renderGauges();
   }
 
   // --- ID table ---
 
-  /** The profile's signals per ID label, with their bit sets. */
-  #signalsOf(id) {
-    const m = this.layout.messages.find((x) => x.id === id.split('@')[0]);
-    return m ? m.signals : [];
-  }
+  #message(id) { return this.layout.messages.find((x) => x.id === id.split('@')[0]); }
 
   async #pollBus() {
-    if (this.busy) return;
-    this.busy = true;
+    if (this.busBusy) return;
+    this.busBusy = true;
     try {
-      this.bus = await this.api('/api/bus');
+      this.bus = await this.engine.call('bus_summary', { limit: 2000 });
       const now = performance.now();
       for (const r of this.bus.ids) {
         const bytes = r.data ? r.data.split(' ') : [];
@@ -170,13 +181,15 @@ export class Workspace {
         this.changedAt.set(r.id, ch);
         this.prevData.set(r.id, bytes);
       }
-      $('busStats').textContent = `${this.bus.active_ids} IDs · ${this.bus.frames_per_sec} fr/s${this.bus.bus_load_pct !== undefined ? ` · load ${this.bus.bus_load_pct}%` : ''} · ${this.bus.total_frames} frames`;
+      $('busStats').textContent = this.bus.total_frames
+        ? `${this.bus.active_ids} IDs · ${fmt(this.bus.frames_per_sec)} fr/s${this.bus.bus_load_pct != null ? ` · load ${this.bus.bus_load_pct}%` : ''} · ${this.bus.total_frames} frames`
+        : 'no bus: connect an adapter';
       this.#renderTable();
       if (!this.selected && this.bus.ids.length) this.select(this.bus.ids[0].id);
     } catch (e) {
-      $('busStats').textContent = `server unreachable (${e.message})`;
+      $('busStats').textContent = `engine: ${e.message}`;
     } finally {
-      this.busy = false;
+      this.busBusy = false;
     }
   }
 
@@ -187,18 +200,17 @@ export class Workspace {
     const now = performance.now();
     const rows = this.bus.ids.filter((r) => (showMuted || !r.muted)).filter((r) => {
       if (!f) return true;
-      const m = this.layout.messages.find((x) => x.id === r.id.split('@')[0]);
+      const m = this.#message(r.id);
       return r.id.toLowerCase().includes(f) || (m && (m.name.toLowerCase().includes(f) || m.signals.some((s) => s.name.toLowerCase().includes(f))));
     });
-    const tb = $('idTable').tBodies[0];
-    tb.replaceChildren(...rows.map((r) => {
-      const m = this.layout.messages.find((x) => x.id === r.id.split('@')[0]);
+    $('idTable').tBodies[0].replaceChildren(...rows.map((r) => {
+      const m = this.#message(r.id);
       const ch = this.changedAt.get(r.id) ?? [];
       const bytes = r.data ? r.data.split(' ') : [];
       const covered = new Set((m?.signals ?? []).flatMap((s) => s.bits));
       const [nc, ns, ne] = r.dynamic_bits;
       const dyn = nc + ns + ne;
-      const tr = el('tr', { class: `${r.id === this.selected ? 'sel' : ''}${r.stale ? ' stale' : ''}${r.muted ? ' muted' : ''}`, tabindex: 0,
+      return el('tr', { class: `${r.id === this.selected ? 'sel' : ''}${r.stale ? ' stale' : ''}${r.muted ? ' muted' : ''}`, tabindex: 0,
         onclick: () => this.select(r.id), onkeydown: (e) => { if (e.key === 'Enter') this.select(r.id); } },
       el('td', { class: 'mono' }, r.id),
       el('td', { title: m ? m.signals.map((s) => s.name).join(', ') : '' }, m ? m.name : el('span', { class: 'dim' }, '—')),
@@ -211,10 +223,9 @@ export class Workspace {
       el('td', { class: 'mono', title: `${nc} counter/checksum, ${ns} continuous, ${ne} event bits` },
         nc ? el('span', { class: 'cls-C' }, `C${nc} `) : '', ns ? el('span', { class: 'cls-S' }, `S${ns} `) : '', ne ? el('span', { class: 'cls-E' }, `E${ne}`) : '', dyn ? '' : el('span', { class: 'dim' }, 'static')),
       el('td', {}, m?.signals.length ? `${m.signals.length} signal${m.signals.length > 1 ? 's' : ''}` : '', covered.size === 0 && dyn ? el('span', { class: 'todo' }, ' unexplained') : ''),
-      el('td', {}, el('input', { type: 'checkbox', title: 'mute: hide this ID (and keep it out of the assistant\'s survey)', checked: r.muted,
+      el('td', {}, el('input', { type: 'checkbox', title: 'mute: hide this ID', checked: r.muted,
         onclick: (e) => e.stopPropagation(),
-        onchange: async (e) => { try { await this.api('/api/mute', { id: r.id, muted: e.target.checked }); } catch (err) { this.log(err.message); } } })));
-      return tr;
+        onchange: async (e) => { try { await this.engine.call('mute', { id: r.id, muted: e.target.checked }); } catch (err) { this.log(err.message); } } })));
     }));
     $('idCount').textContent = `${rows.length} of ${this.bus.ids.length}`;
   }
@@ -226,13 +237,14 @@ export class Workspace {
     this.lastHeat = null;
     this.#renderTable();
     this.#pollDetail();
+    for (const fn of this.listeners) fn(id);
   }
 
   async #pollDetail() {
-    if (!this.selected || this.detailBusy) return;
+    if (!this.selected || this.detailBusy || $('view-traffic').hidden) return;
     this.detailBusy = true;
     try {
-      const h = await this.api(`/api/heatmap?id=${encodeURIComponent(this.selected)}&history=24`);
+      const h = await this.engine.call('heatmap', { id: this.selected, history: 24 });
       this.lastHeat = h;
       this.#renderDetail(h);
     } catch (e) {
@@ -244,18 +256,16 @@ export class Workspace {
 
   #renderDetail(h) {
     if (!h) return;
-    const sigs = this.#signalsOf(h.id);
-    const m = this.layout.messages.find((x) => x.id === h.id.split('@')[0]);
+    const m = this.#message(h.id);
+    const sigs = m?.signals ?? [];
     $('detailHead').replaceChildren(el('span', { class: 'mono big' }, h.id), ' ', m ? el('b', {}, m.name) : '', ` · ${h.hz.toFixed(1)} Hz · DLC ${h.dlc} · ${h.count} frames`);
     const owner = new Map(); // bit -> signal index
     sigs.forEach((s, k) => s.bits.forEach((b) => owner.set(b, k)));
     const dyn = new Map(h.dynamic_bits.map((b) => [b.bit, b]));
     const maxCh = Math.max(1, ...h.dynamic_bits.map((b) => b.changes));
-    const grid = $('heat');
     const rows = [el('tr', {}, el('th', {}, 'byte'), ...[7, 6, 5, 4, 3, 2, 1, 0].map((b) => el('th', {}, `b${b}`)), el('th', {}, 'hex'))];
     const bytes = h.data ? h.data.split(' ') : [];
-    for (let byte = 0; byte < Math.max(8, h.dlc); byte++) {
-      if (byte >= 8) break; // CAN-FD > 8 bytes: the live heatmap covers the first 8
+    for (let byte = 0; byte < Math.min(8, Math.max(1, h.dlc)); byte++) {
       const cells = [7, 6, 5, 4, 3, 2, 1, 0].map((bit) => {
         const k = byte * 8 + bit;
         const cls = h.grid[byte]?.[7 - bit] ?? '.';
@@ -264,29 +274,26 @@ export class Workspace {
         const heat = d ? Math.max(0.12, Math.log1p(d.changes) / Math.log1p(maxCh)) : 0;
         const style = [`--heat:${heat.toFixed(2)}`];
         if (o !== undefined) style.push(`--sig:${PALETTE[o % PALETTE.length]}`);
-        const title = `bit ${k} (byte ${byte} bit ${bit}) · ${CLASS_NAME[cls] ?? cls}` + (d ? ` · ${d.changes} changes, toggle ratio ${d.toggle_ratio}, last ${d.last_change_age_ms} ms ago${d.baseline_noise ? ' · baseline noise' : ''}` : ' · never changed') + (o !== undefined ? ` · ${sigs[o].name}` : (d ? ' · not in the profile' : ''));
+        const title = `bit ${k} (byte ${byte} bit ${bit}) · ${CLASS_NAME[cls] ?? cls}` + (d ? ` · ${d.changes} changes, toggle ratio ${d.toggle_ratio}, last ${d.last_change_age_ms} ms ago` : ' · never changed') + (o !== undefined ? ` · ${sigs[o].name}` : (d ? ' · not in the profile' : ''));
         return el('td', { class: `bit cls-${cls === '.' ? 'n' : cls}${o !== undefined ? ' owned' : ''}${d && o === undefined && cls !== 'C' ? ' todo' : ''}`, style: style.join(';'), title },
           d ? String(d.value) : el('span', { class: 'dim' }, String((parseInt(bytes[byte] ?? '0', 16) >> bit) & 1)));
       });
       rows.push(el('tr', {}, el('th', {}, byte), ...cells, el('td', { class: 'mono' }, bytes[byte] ?? '')));
     }
-    grid.replaceChildren(...rows);
-    // signals of this ID: decoded value and where it came from
-    const prov = this.layout.profile?.signals ?? {};
+    $('heat').replaceChildren(...rows);
+    const prov = this.profiles.active?.signals ?? {};
     const dec = new Map((h.decoded ?? []).map((d) => [d.name, d]));
     $('detailSignals').replaceChildren(...(sigs.length ? sigs.map((s, k) => {
-      const p = prov[`${h.id.split('@')[0]}/${s.name}`];
+      const key = `${h.id.split('@')[0]}/${s.name}`;
       const d = dec.get(s.name);
-      const verified = p?.verified ?? '';
       return el('li', {},
         el('span', { class: 'swatch', style: `background:${PALETTE[k % PALETTE.length]}` }), ' ',
-        el('b', {}, s.name), ' ', el('span', { class: 'mono val' }, d ? `${Number(d.value.toPrecision(6))} ${s.unit}` : '–'), ' ',
+        el('b', {}, s.name), ' ', el('span', { class: 'mono val' }, d ? `${fmt(d.value)} ${s.unit}` : '–'), ' ',
         el('span', { class: 'dim mono' }, `${s.start_bit}|${s.length}${s.byte_order === 'big_endian' ? '@0' : '@1'}${s.is_signed ? '-' : '+'} ×${s.factor}${s.offset ? ` ${s.offset > 0 ? '+' : ''}${s.offset}` : ''}`), ' ',
-        verified ? el('span', { class: `badge ${verified.startsWith('PASS') ? 'pass' : 'warn'}`, title: [p.method, p.recording && `recording ${p.recording}`].filter(Boolean).join(' · ') }, verified.split(':')[0]) : el('span', { class: 'badge', title: s.comment ?? '' }, 'unverified'));
+        this.#badge(prov[key], s));
     }) : [el('li', { class: 'dim' }, 'No signals in the profile for this ID yet.')]));
     const todo = h.dynamic_bits.filter((b) => !owner.has(b.bit) && b.class !== 'COUNTER_OR_CRC').length;
     $('detailTodo').textContent = todo ? `${todo} changing bit${todo > 1 ? 's' : ''} not explained by the profile (red outline).` : '';
-    // payload history, changed bytes highlighted
     const hist = h.history.slice().reverse();
     $('history').replaceChildren(...hist.map((e, i) => {
       const bs = e.data.split(' ');
@@ -296,12 +303,152 @@ export class Workspace {
     }));
   }
 
-  // --- wizard ---
+  #badge(p, s) {
+    const verified = p?.verified ?? '';
+    if (!verified) return el('span', { class: 'badge', title: s?.comment ?? '' }, 'unverified');
+    return el('span', { class: `badge ${verified.startsWith('PASS') ? 'pass' : 'warn'}`, title: [verified, p.method, p.recording && `recording ${p.recording}`].filter(Boolean).join(' · ') }, verified.split(':')[0]);
+  }
+
+  // --- identified signals ---
+
+  #allSignals() {
+    return this.layout.messages.flatMap((m) => m.signals.map((s) => ({ ...s, can_id: m.id, message: m.name, key: `${m.id}/${s.name}` })));
+  }
+
+  #renderSignals() {
+    if ($('view-signals').hidden) return;
+    const prov = this.profiles.active?.signals ?? {};
+    const sigs = this.#allSignals();
+    $('signalCount').textContent = this.profiles.active ? `${sigs.length} in ${this.profiles.active.name}` : 'no vehicle profile';
+    $('signalTable').tBodies[0].replaceChildren(...(sigs.length ? sigs.map((s) => {
+      const p = prov[s.key] ?? {};
+      return el('tr', {},
+        el('td', {}, el('b', {}, s.name)),
+        el('td', { class: 'mono' }, el('a', { href: '#', onclick: (e) => { e.preventDefault(); this.show('traffic'); this.select(s.can_id); } }, s.can_id), ` ${s.message}`),
+        el('td', { class: 'mono' }, `${s.start_bit}|${s.length} ${s.byte_order === 'big_endian' ? 'BE' : 'LE'} ${s.is_signed ? 's' : 'u'}`),
+        el('td', { class: 'mono' }, `×${s.factor}${s.offset ? ` ${s.offset > 0 ? '+' : ''}${s.offset}` : ''} ${s.unit}`),
+        el('td', { class: 'mono val num', dataset: { live: s.key } }, '–'),
+        el('td', {}, this.#badge(p, s)),
+        el('td', { class: 'dim small' }, [p.method, p.recording].filter(Boolean).join(' · ') || (s.comment ?? '')),
+        el('td', {}, el('button', { onclick: () => this.pinGauge(s.key) }, 'Gauge'), ' ',
+          el('button', { onclick: () => this.removeSignal(s) }, 'Remove')));
+    }) : [el('tr', {}, el('td', { colspan: 8, class: 'dim' }, 'No signals yet. Use “Find a signal…” or ask the assistant.'))]));
+  }
+
+  async removeSignal(s) {
+    if (!confirm(`Remove ${s.name} (${s.can_id}) from the profile?`)) return;
+    await this.engine.call('remove_signal', { can_id: s.can_id, name: s.name });
+    await this.profiles.forgetSignal(s.key);
+    await this.profiles.save();
+    this.log(`removed ${s.key}`);
+  }
+
+  // --- saved gauges ---
+
+  async pinGauge(key, style = 'dial') {
+    if (!this.profiles.active) throw new Error('no vehicle profile');
+    if (!this.#allSignals().some((s) => s.key === key)) throw new Error(`no signal ${key} in the profile`);
+    const g = (this.profiles.active.gauges ?? []).filter((x) => x.signal !== key);
+    g.push({ signal: key, style });
+    await this.profiles.setGauges(g);
+    this.show('gauges');
+  }
+
+  async #pollValues() {
+    if (this.valuesBusy) return;
+    this.valuesBusy = true;
+    try {
+      this.values = await this.engine.call('values');
+      const now = performance.now();
+      for (const [k, v] of Object.entries(this.values)) {
+        const s = this.seen.get(k) ?? [v.value, v.value];
+        this.seen.set(k, [Math.min(s[0], v.value), Math.max(s[1], v.value)]);
+        const tr = this.trends.get(k) ?? [];
+        tr.push([now, v.value]);
+        while (tr.length && tr[0][0] < now - 30000) tr.shift();
+        this.trends.set(k, tr);
+      }
+      for (const td of document.querySelectorAll('[data-live]')) {
+        const v = this.values[td.dataset.live];
+        td.textContent = v ? `${fmt(v.value)} ${v.unit}` : '–';
+      }
+      this.#updateGauges();
+    } catch { /* engine starting */ } finally {
+      this.valuesBusy = false;
+    }
+  }
+
+  /** A gauge's scale: its own if set, else what the bus showed (this session and the wizard run that
+   * found the signal), padded and symmetric around zero for a signed signal; else the DBC's range. */
+  #range(g, s) {
+    if (Number.isFinite(g.min) && Number.isFinite(g.max) && g.max > g.min) return [g.min, g.max];
+    const spans = [this.seen.get(g.signal), this.profiles.active?.signals?.[g.signal]?.range].filter((r) => r && r[1] > r[0]);
+    if (spans.length) {
+      const lo = Math.min(...spans.map((r) => r[0]));
+      const hi = Math.max(...spans.map((r) => r[1]));
+      const pad = (hi - lo) * 0.1;
+      if (lo < 0 && hi > 0) { const m = Math.max(-lo, hi) + pad; return [-m, m]; }
+      return [lo >= 0 && lo - pad < 0 ? 0 : lo - pad, hi + pad];
+    }
+    return [s?.min ?? 0, s?.max ?? 100];
+  }
+
+  #renderGauges() {
+    const gauges = this.profiles.active?.gauges ?? [];
+    $('gaugeEmpty').hidden = gauges.length > 0;
+    const sigs = new Map(this.#allSignals().map((s) => [s.key, s]));
+    $('gaugeGrid').replaceChildren(...gauges.map((g, i) => {
+      const s = sigs.get(g.signal);
+      const card = el('div', { class: `gcard g-${g.style}`, dataset: { gauge: g.signal } },
+        el('div', { class: 'ghead' }, el('b', {}, s?.name ?? g.signal), el('span', { class: 'dim mono' }, ` ${g.signal.split('/')[0]}`),
+          el('select', { 'aria-label': 'gauge style', onchange: async (e) => { gauges[i] = { ...g, style: e.target.value }; await this.profiles.setGauges(gauges); } },
+            ...['dial', 'bar', 'trend', 'number'].map((x) => el('option', { value: x, selected: x === g.style }, x))),
+          el('button', { title: 'remove this gauge', onclick: async () => { await this.profiles.setGauges(gauges.filter((_, j) => j !== i)); } }, '×')),
+        g.style === 'dial' ? svg('svg', { viewBox: '0 0 120 80', class: 'dial' },
+          svg('path', { d: 'M15 70 A50 50 0 0 1 105 70', class: 'track' }), svg('path', { d: 'M15 70 A50 50 0 0 1 105 70', class: 'arc', pathLength: 100 }),
+          svg('line', { x1: 60, y1: 70, x2: 60, y2: 26, class: 'needle' }))
+          : g.style === 'bar' ? el('div', { class: 'gbar' }, el('div', { class: 'gfill' }))
+            : g.style === 'trend' ? svg('svg', { viewBox: '0 0 200 60', class: 'trend', preserveAspectRatio: 'none' }, svg('polyline', { points: '' })) : '',
+        el('div', { class: 'gval mono' }, '–'), el('div', { class: 'grange dim mono' }, ''),
+        s ? '' : el('div', { class: 'todo' }, 'this signal is no longer in the profile'));
+      return card;
+    }));
+    this.#updateGauges();
+  }
+
+  #updateGauges() {
+    const sigs = new Map(this.#allSignals().map((s) => [s.key, s]));
+    for (const card of document.querySelectorAll('[data-gauge]')) {
+      const key = card.dataset.gauge;
+      const g = (this.profiles.active?.gauges ?? []).find((x) => x.signal === key) ?? { signal: key };
+      const s = sigs.get(key);
+      const v = this.values[key];
+      const [lo, hi] = this.#range(g, s);
+      const f = v ? Math.max(0, Math.min(1, (v.value - lo) / ((hi - lo) || 1))) : 0;
+      card.querySelector('.gval').textContent = v ? `${fmt(v.value)} ${v.unit}` : '–';
+      card.querySelector('.grange').textContent = `${fmt(lo)} … ${fmt(hi)}${v && v.age_ms > 2000 ? ' · stale' : ''}`;
+      const needle = card.querySelector('.needle');
+      if (needle) {
+        needle.setAttribute('transform', `rotate(${-90 + 180 * f} 60 70)`);
+        card.querySelector('.arc').style.strokeDasharray = `${f * 100} 100`;
+      }
+      const fill = card.querySelector('.gfill');
+      if (fill) fill.style.width = `${f * 100}%`;
+      const line = card.querySelector('.trend polyline');
+      if (line) {
+        const tr = this.trends.get(key) ?? [];
+        const now = performance.now();
+        line.setAttribute('points', tr.map(([t, x]) => `${(200 * (1 - (now - t) / 30000)).toFixed(1)},${(58 - 56 * Math.max(0, Math.min(1, (x - lo) / ((hi - lo) || 1)))).toFixed(1)}`).join(' '));
+      }
+    }
+  }
+
+  // --- find a signal ---
 
   #wireWizard() {
     const open = (canId) => {
-      if (!this.profiles.some((p) => p.active)) {
-        this.log('wizard: create or choose a vehicle profile first');
+      if (!this.profiles.active) {
+        this.log('find a signal: create or choose a vehicle profile first');
         $('profileNew').click();
         return;
       }
@@ -313,23 +460,22 @@ export class Workspace {
       $('wizDlg').showModal();
     };
     $('findSignal').onclick = () => open(null);
-    $('findHere').onclick = () => open(this.selected);
+    $('findHere').onclick = () => open(this.selected?.split('@')[0]);
     $('wizControl').onchange = () => { $('wizOther').hidden = $('wizControl').value !== 'other'; };
     $('wizForm').onsubmit = async (e) => {
       e.preventDefault();
       if (e.submitter?.value === 'cancel') return $('wizDlg').close();
       const body = { control: $('wizControl').value, name: $('wizName').value.trim() };
-      if ($('wizId').value && $('wizUseId').checked) body.can_id = $('wizId').value.split('@')[0];
+      if ($('wizId').value && $('wizUseId').checked) body.can_id = $('wizId').value;
       if (body.control === 'other') Object.assign(body, { unit: $('wizUnit').value, min: Number($('wizMin').value), max: Number($('wizMax').value) });
       try {
-        await this.api('/api/wizard/start', body);
+        await this.wizard.start(body);
         $('wizDlg').close();
-        document.getElementById('assistant').scrollIntoView({ behavior: 'smooth' });
       } catch (err) {
         $('wizError').textContent = err.message;
       }
     };
-    $('wizCancel').onclick = async () => { try { await this.api('/api/wizard/cancel', {}); } catch (e) { this.log(e.message); } };
+    $('wizCancel').onclick = () => this.wizard.cancel();
   }
 
   #wizardEvent(ev) {
@@ -337,20 +483,19 @@ export class Workspace {
     $('wizCancel').hidden = !['recording', 'analysing', 'choose'].includes(ev.stage);
     const f = ev.field ? `${ev.field.can_id} ${ev.field.start_bit}|${ev.field.length} ${ev.field.byte_order === 'big_endian' ? 'BE' : 'LE'} ${ev.field.is_signed ? 'signed' : 'unsigned'}` : '';
     const text = {
-      recording: `Recording ${ev.recording}: follow the instructions below.`,
+      recording: `Recording for ${ev.name}: follow the instructions below.`,
       analysing: `Analysing: ${ev.step}${f ? ` (${f})` : ''}…`,
-      choose: `Found ${f} (R² ${ev.field?.r2}). Pick the reading that makes sense below.${(ev.warnings ?? []).length ? ` Note: ${ev.warnings.join(' ')}` : ''}`,
-      done: `${ev.signal} added to the profile on ${ev.can_id}: verification ${ev.verdict}${ev.verdict !== 'PASS' && ev.reasons?.length ? ` (${ev.reasons.join('; ')})` : ''}.`,
-      failed: `Wizard stopped: ${ev.error}`,
-      cancelled: 'Wizard cancelled.',
+      choose: `Found ${f} (R² ${Number(ev.field?.r2).toFixed(3)}). Pick the reading that makes sense below.${(ev.warnings ?? []).length ? ` Note: ${ev.warnings.join(' ')}` : ''}`,
+      done: `${ev.name} added to the profile on ${ev.can_id}: verification ${ev.verdict}${ev.verdict !== 'PASS' && ev.reasons?.length ? ` (${ev.reasons.join('; ')})` : ''}.`,
+      failed: `Find a signal stopped: ${ev.error}`,
+      cancelled: 'Find a signal cancelled.',
     }[ev.stage] ?? ev.stage;
     s.textContent = text;
     s.className = `wiz-${ev.stage}`;
-    this.log(`wizard: ${text}`);
+    this.log(`find a signal: ${text}`);
     if (ev.stage === 'done') {
       this.refreshLayout();
-      this.refreshProfiles();
-      if (ev.can_id) this.select(ev.can_id);
+      if (ev.can_id) { this.show('traffic'); this.select(ev.can_id); }
     }
   }
 }

@@ -116,3 +116,56 @@ impl CanCore {
         self.engine.reset();
     }
 }
+
+/// The whole lab engine for the browser (see `lab.rs`): frames in, JSON tools out. Runs in a Web
+/// Worker (`web/engine-worker.js`).
+#[wasm_bindgen]
+pub struct LabCore {
+    lab: crate::lab::Lab,
+}
+
+#[wasm_bindgen]
+impl LabCore {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> LabCore {
+        LabCore { lab: crate::lab::Lab::new() }
+    }
+
+    /// A batch of frames, in the live ranking's layout: `t_us[i]` (page clock, microseconds),
+    /// raw gs_usb `can_id[i]` (bit 31 = extended), `ch[i]`, `len[i]`, payload at `data[i*64..]`.
+    pub fn push_batch(&mut self, t_us: &[f64], can_id: &[u32], ch: &[u8], len: &[u8], data: &[u8]) -> usize {
+        let n = t_us.len().min(can_id.len()).min(ch.len()).min(len.len()).min(data.len() / 64);
+        for i in 0..n {
+            let l = (len[i] as usize).min(64);
+            self.lab.push(t_us[i].max(0.0) as u64, can_id[i], ch[i], &data[i * 64..i * 64 + l]);
+        }
+        n
+    }
+
+    /// Runs one tool (`lab.rs`); `args` and the result are JSON text.
+    pub fn call(&mut self, tool: &str, args: &str) -> Result<String, JsError> {
+        let a: serde_json::Value = serde_json::from_str(if args.is_empty() { "{}" } else { args }).map_err(|e| JsError::new(&e.to_string()))?;
+        let v = self.lab.call(tool, &a).map_err(|e| JsError::new(&e))?;
+        Ok(v.to_string())
+    }
+
+    /// The tools' descriptions and parameters (JSON), for the assistant.
+    pub fn tool_definitions() -> String {
+        crate::lab::tool_definitions().to_string()
+    }
+
+    /// A finished recording as CANREC1 bytes (for browser storage and export).
+    pub fn recording_bytes(&self, name: &str) -> Result<Vec<u8>, JsError> {
+        self.lab.recording_bytes(name).map_err(|e| JsError::new(&e))
+    }
+
+    pub fn load_recording(&mut self, bytes: &[u8]) -> Result<String, JsError> {
+        Ok(self.lab.load_recording(bytes).map_err(|e| JsError::new(&e))?.to_string())
+    }
+}
+
+impl Default for LabCore {
+    fn default() -> Self {
+        Self::new()
+    }
+}

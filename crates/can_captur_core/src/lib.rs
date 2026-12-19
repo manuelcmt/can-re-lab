@@ -5,6 +5,7 @@ pub mod dbc;
 pub mod engine;
 pub mod frame;
 pub mod gs_usb;
+pub mod lab;
 pub mod re;
 #[cfg(feature = "wasm")]
 pub mod wasm;

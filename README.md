@@ -1,47 +1,49 @@
-# CAN Lab — edge-to-browser CAN reverse-engineering suite
+# CAN Lab — CAN reverse engineering in the browser
 
 ```
-candleLight / gs_usb adapter ──USB bulk──▶ browser (WebUSB driver) ──┬─▶ can_captur_core (Wasm) ─▶ UI
-                                                                    └─▶ web/bridge.js ──ws://127.0.0.1:8765/ws──▶ can_mcp_server ──MCP──▶ LLM assistant
+candleLight / gs_usb adapter ──USB bulk──▶ browser (WebUSB driver)
+   └─▶ lab engine: can_captur_core (Wasm, Web Worker) ── traffic views, recordings, field search, scales, verification, DBC
+   └─▶ embedded assistant: a language model on the user's GPU (WebLLM, WebGPU) ── calls the engine's tools
+   └─▶ (optional) web/bridge.js ──ws://127.0.0.1:8765/ws──▶ can_mcp_server ──MCP──▶ an external assistant
 ```
+
+Everything happens in the page: the bus is analysed by the Rust core compiled to WebAssembly, vehicle profiles
+(DBC + details + provenance + gauges) and recordings live in the browser (IndexedDB), and the assistant is a
+small language model running on the user's GPU. The server is optional: only to let an external assistant (MCP)
+work on the same bus.
 
 | Path | What |
 |---|---|
-| `crates/can_captur_core` | Engine shared by Wasm and native: `gs_host_frame` parsing (classic and CAN-FD, HW timestamp wrap, channels), per-ID metrics, 64-bit `BitStateMatrix` + classification, baseline/action diffing, DBC parse/decode/export. `re/`: recordings with a reference series, survey, correlation, bit search, scale/offset fit, verification, DBC checking, OBD2/ISO-TP. |
-| `crates/can_mcp_server` | MCP server (stdio and Streamable HTTP at `/mcp`), WebSocket frame bridge at `/ws`, `/api/status`, `/api/dbc` download, optional simulated vehicle. |
-| `web/bridge.js` | `CanLabBridge`: attaches to a started gsusb-web channel (as a driver detector) and streams its frames to the server; relays server events (capture prompts, reference UI); sends reference samples on the bus clock; executes OBD2/UDS transmit requests (normal mode only); reports controller state. |
-| `web/bus-tools.js` | `detectBitrate(channel)`: passive (listen-only) bit-rate probing. |
-| `web/lab.html` | Lab page: real adapter or the driver's simulator, listen-only by default, optional bit-rate auto-detect, bus state, capture prompts, reference input (sweep slider / hold tags / event button), live ranking with gauges and "This one" during a sweep, `.dbc` download. |
-| `web/live-rank-*.js` | Live sweep ranking: `core` (rolling buffer, snapshot, field enumeration, CPU scorer, exact float64 re-check), `gpu` (WGSL shader, WebGPU), `worker` (runs either scorer every ~250 ms off the main thread). |
-| `web/car-sim.html` | Bench car simulator: drives a second real gs_usb adapter as a car (normal mode, traffic + OBD2/UDS ECU) so the lab page can be tested on a two-adapter bus. |
-| `web/sim-vehicle.js` | Simulated car (speed, rpm, brake, throttle, steering, blinkers) plus an OBD2/UDS engine ECU, injected into the driver's `SimUsbDevice`; only error frames at a wrong bit rate. |
-| `web/gsusb-web/` | **Not committed.** Copy or symlink the gsusb-web driver here (`sdk/web` from gs_usb_user: `gsusb.js`, `simulator.js`). It is GPL-2.0-only; this repo is MIT and only talks to it through its public API. |
-| `scripts/`, `web/test/` | End-to-end checks (`e2e_sim.py`, `e2e_re.py`, `ws_bridge_test.py`, `bridge.integration.mjs`, `re.integration.mjs`). |
+| `crates/can_captur_core` | The engine, native and Wasm: `gs_host_frame` parsing, per-ID metrics, 64-bit `BitStateMatrix` + classification, baseline/action diffing, DBC parse/decode/export. `re/`: recordings with a reference series, survey, correlation, bit search, scale fit, scale interpretations, verification (reference and landmarks), DBC checking, OBD2/ISO-TP. `lab.rs`: all of it behind one JSON tool interface (`Lab::call`); `wasm.rs`: `LabCore` for the browser. |
+| `web/lab.html` | The lab: vehicle profile bar, adapter (WebUSB or the simulator), **Traffic** (ID table + heatmap + history), **Signals** (identified signals, verification, provenance), **Gauges** (saved per vehicle), **Find a signal…** (the wizard: follow wheel / pedal / slider, live ranking, scale cards), the **Assistant** panel. Settings: bit rate, listen-only, recordings, optional server mirror, log. |
+| `web/engine.js`, `web/engine-worker.js` | The lab engine in a Web Worker (`LabCore`, from `web/pkg`, built by `scripts/build_wasm.sh`). |
+| `web/store.js` | IndexedDB: vehicle profiles (`Profiles`: create empty / copy / from .dbc / from an exported profile, activate, save, provenance, gauges, export) and recordings. |
+| `web/wizard.js` | "Find a signal" in the browser: record → correlate → bitsearch → propose_scales → the user's choice → register → verify → provenance. |
+| `web/assistant.js`, `web/llm-worker.js` | The embedded assistant: Qwen3 (4B by default; 8B / 1.7B) through WebLLM on WebGPU, Qwen `<tool_call>` convention, tools = the engine (condensed for a small context) + UI actions (start the wizard, show an ID, save a gauge); comments on wizard runs. Numbers always come from the engine. |
+| `web/vendor/` | **Not committed.** WebLLM (`scripts/fetch_vendor.sh`). The model weights are downloaded by the page on first use (Hugging Face) and cached by the browser. |
+| `web/follow-ref.js`, `steps-ref.js`, `guided-ref.js` | Reference input: follow a virtual wheel / pedal (landmark holds), steps, guided pattern. |
+| `web/live-rank-*.js` | Live ranking during a run: rolling buffer, field enumeration, behaviour matching (values, d/dt, d²/dt²), WebGPU or JS scorer in a worker. |
+| `web/workspace.js` | The views: profiles, ID table, heatmap with signal overlays, identified signals, saved gauges, find-a-signal dialog. |
+| `crates/can_mcp_server`, `web/bridge.js` | Optional: MCP server (stdio / Streamable HTTP `/mcp`) with its own engine, fed by the page over `/ws` ("Mirror to server"). |
+| `web/car-sim.html`, `web/sim-vehicle.js` | Bench car simulator (second adapter) and the in-page simulated car. |
+| `web/gsusb-web/` | **Not committed.** The gsusb-web WebUSB driver (`sdk/web` of gs_usb_user, GPL-2.0-only; this repo only uses its public API). |
 
-## The lab workspace
+## Run the lab
 
-`web/lab.html` is the reverse-engineering workspace (after capture), with the assistant as one panel of it:
+```bash
+scripts/build_wasm.sh        # the engine -> web/pkg (needs the rustup toolchain with wasm32-unknown-unknown + wasm-pack)
+scripts/fetch_vendor.sh      # WebLLM -> web/vendor
+cd web && python3 -m http.server 8000 --bind 127.0.0.1   # then open http://127.0.0.1:8000/lab.html in Chrome / Edge
+```
 
-- **Vehicle profiles** (top bar): a profile is a DBC plus make / model / year / notes and the provenance of each
-  signal (how it was found, the recording, the verification). Create one empty, as a copy of the active one, or
-  from a `.dbc` file; switch between them; export the `.dbc`. Stored in `profiles/<id>/` (`profile.json`,
-  `vehicle.dbc`; `--profiles-dir`); the active one decodes the bus, and every schema change
-  (`register_dbc_signal`, `import_dbc`, a wizard result) is saved into it. MCP: `list_profiles`, `activate_profile`.
-- **IDs**: every ID live (rate, DLC, payload with changing bytes highlighted, counter / continuous / event bits,
-  profile coverage, mute), filterable by ID, message or signal name.
-- **Heatmap** of the selected ID: how often each bit changes, counters hatched, the profile's signals framed in
-  colour, changing bits the profile does not explain dashed in red; decoded values with a verification badge;
-  recent payloads.
-- **Find a signal…** (for the active profile): steering wheel or pedal (follow a virtual wheel / bar) or anything
-  else (slider). The server records, locates the ID and the exact field, shows the scale interpretations, registers
-  the user's choice in the profile and verifies it (landmarks for follow runs), and notes the provenance.
-  HTTP: `/api/wizard/start|cancel`, events `{"type":"wizard","stage":...}`.
+WebUSB and WebGPU need a Chromium browser on `localhost` (or https). The assistant needs WebGPU and, for the
+default model, about 3.5 GB of GPU memory; the first load downloads the model.
 
-HTTP API for the page: `/api/bus`, `/api/heatmap?id=`, `/api/layout`, `/api/mute`, `/api/profiles`
-(GET list, POST create+activate), `/api/profiles/active`, `/api/profiles/details`, `/api/profiles/dbc?id=`.
-Test: `node scripts/lab_e2e.mjs --server http://127.0.0.1:8766 [--shots dir]` (a fresh server only).
+Tests: `node scripts/lab_e2e.mjs [--shots dir]` (the whole flow in headless Edge, no server);
+`node scripts/assistant_e2e.mjs --cache <browser-profile-dir> [--model ...]` (the embedded assistant on the GPU);
+`cargo test --lib --tests`; `node --test web/test/live-rank.test.mjs`.
 
-## Run
+## The optional MCP server
 
 ```bash
 cargo run --release -p can_mcp_server                 # real adapter via the browser bridge
@@ -203,10 +205,12 @@ The reference-based workflow (survey → correlate → bitsearch → fit → ver
 ## Wasm build
 
 ```bash
-wasm-pack build crates/can_captur_core --target web --out-dir ../../web/pkg -- --features wasm
+scripts/build_wasm.sh   # = wasm-pack build crates/can_captur_core --target web --release --out-dir ../../web/pkg -- --features wasm
 ```
 
-Exposes `CanCore` (`push_gs_usb_frame`, `summary_json`, `heatmap_json`, `open_window`, `close_window_as_baseline`, `close_window_as_action`, `register_dbc_signal`, `import_dbc`, `export_dbc`, `set_muted`, `reset`).
+Exposes `LabCore` (the lab: `push_batch`, `call(tool, json)`, `tool_definitions`, `recording_bytes`,
+`load_recording`; tools in `crates/can_captur_core/src/lab.rs`) and the older `CanCore`. The system Rust of some
+distributions has no `wasm32` standard library: the script uses the rustup toolchain in `~/.cargo/bin`.
 
 ## Test
 
