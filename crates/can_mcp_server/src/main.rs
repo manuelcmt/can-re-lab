@@ -1,9 +1,11 @@
 mod http;
 mod mcp;
+mod profiles;
 mod re_tools;
 mod sim;
 mod state;
 mod tools;
+mod wizard;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -35,7 +37,10 @@ struct Args {
     /// Directory where finished recordings are saved and loaded from at startup.
     #[arg(long, default_value = "recordings")]
     data_dir: std::path::PathBuf,
-    /// Keep recordings in memory only (nothing saved or loaded).
+    /// Directory of the vehicle profiles (a DBC plus details each); the active one decodes the bus.
+    #[arg(long, default_value = "profiles")]
+    profiles_dir: std::path::PathBuf,
+    /// Keep recordings and the DBC in memory only (no recordings or profiles saved or loaded).
     #[arg(long)]
     no_persist: bool,
 }
@@ -48,6 +53,19 @@ async fn main() {
         match state.load_recordings(args.data_dir.clone()) {
             Ok(n) => eprintln!("[can-mcp] recordings saved in {} ({n} loaded)", args.data_dir.display()),
             Err(e) => eprintln!("[can-mcp] recordings not persisted: {e}"),
+        }
+        match profiles::ProfileStore::open(args.profiles_dir.clone()) {
+            Ok(store) => {
+                let active = store.active.clone();
+                *state.profiles.lock().unwrap() = Some(store);
+                if let Some(a) = active {
+                    match state.activate_profile(Some(&a)) {
+                        Ok(v) => eprintln!("[can-mcp] vehicle profile '{a}' active ({} signals)", v["dbc_signals"]),
+                        Err(e) => eprintln!("[can-mcp] could not load profile '{a}': {e}"),
+                    }
+                }
+            }
+            Err(e) => eprintln!("[can-mcp] profiles disabled: {e}"),
         }
     }
 

@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Request, State};
+use axum::extract::{Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -41,7 +41,18 @@ pub fn router(state: Arc<AppState>, simulate: bool) -> Router {
         .route("/api/dbc", get(download_dbc))
         .route("/api/reset", post(reset))
         .route("/api/reference", post(post_reference))
-        .route("/api/recordings", get(list_recordings));
+        .route("/api/recordings", get(list_recordings))
+        .route("/api/bus", get(bus_summary))
+        .route("/api/heatmap", get(heatmap))
+        .route("/api/layout", get(layout))
+        .route("/api/mute", post(mute))
+        .route("/api/profiles", get(profiles_list).post(profiles_create))
+        .route("/api/profiles/active", post(profiles_activate))
+        .route("/api/profiles/details", post(profiles_details))
+        .route("/api/profiles/dbc", get(profiles_dbc))
+        .route("/api/wizard", get(wizard_state))
+        .route("/api/wizard/start", post(wizard_start))
+        .route("/api/wizard/cancel", post(wizard_cancel));
     if simulate {
         r = r.route("/sim", post(sim::control).get(sim::get_state));
     }
@@ -157,6 +168,141 @@ async fn list_recordings(State(state): State<Arc<AppState>>) -> Json<Value> {
     Json(json!({"active": e.active_recordings(), "recordings": e.recordings()}))
 }
 
+// --- lab workspace ---
+
+fn bad(e: String) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({"error": e}))).into_response()
+}
+
+/// `GET /api/bus`: every ID (muted included) with rate, DLC, last payload and bit classes.
+async fn bus_summary(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let s = state.engine().summary(2000, true);
+    Json(serde_json::to_value(s).unwrap_or_default())
+}
+
+#[derive(serde::Deserialize)]
+struct IdQuery {
+    id: String,
+    #[serde(default)]
+    history: Option<usize>,
+}
+
+/// `GET /api/heatmap?id=0x2E4[@1]&history=40`: bit classes and flip counts, recent payloads, decoded signals.
+async fn heatmap(State(state): State<Arc<AppState>>, Query(q): Query<IdQuery>) -> Response {
+    let Some(key) = parse_key(&q.id) else { return bad(format!("bad id '{}'", q.id)) };
+    match state.engine().heatmap(key, q.history.unwrap_or(40).min(400)) {
+        Some(h) => Json(serde_json::to_value(h).unwrap_or_default()).into_response(),
+        None => bad(format!("{} has not been seen on the bus", q.id)),
+    }
+}
+
+fn parse_key(s: &str) -> Option<u32> {
+    let (id, ch) = s.split_once('@').map_or((s, 0u8), |(a, c)| (a, c.parse().unwrap_or(0)));
+    let (id, ext) = can_captur_core::frame::parse_can_id(id)?;
+    Some(can_captur_core::frame::key_of(id, ext, ch))
+}
+
+/// `GET /api/layout`: the schema's signals per message with their bit positions (Intel numbering),
+/// for drawing them over the heatmap, plus the active profile.
+async fn layout(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let db = state.engine().dbc.clone();
+    let mut msgs = vec![];
+    for m in db.messages.values() {
+        let sigs: Vec<Value> = m
+            .signals
+            .iter()
+            .map(|s| json!({"name": s.name, "bits": s.bit_positions().unwrap_or_default(), "start_bit": s.start_bit, "length": s.length,
+                "byte_order": if s.byte_order == can_captur_core::dbc::ByteOrder::BigEndian { "big_endian" } else { "little_endian" },
+                "is_signed": s.is_signed, "factor": s.factor, "offset": s.offset, "unit": s.unit, "comment": s.comment}))
+            .collect();
+        msgs.push(json!({"id": format_can_id_ext(m.id, m.is_extended), "name": m.name, "dlc": m.dlc, "signals": sigs}));
+    }
+    Json(json!({"messages": msgs, "profile": state.active_profile()}))
+}
+
+fn format_can_id_ext(id: u32, ext: bool) -> String {
+    if ext { format!("0x{id:08X}") } else { format!("0x{id:03X}") }
+}
+
+#[derive(serde::Deserialize)]
+struct MuteBody {
+    id: String,
+    muted: bool,
+}
+
+async fn mute(State(state): State<Arc<AppState>>, Json(b): Json<MuteBody>) -> Response {
+    let Some(key) = parse_key(&b.id) else { return bad(format!("bad id '{}'", b.id)) };
+    state.engine().set_muted(key, b.muted);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn profiles_list(State(state): State<Arc<AppState>>) -> Response {
+    match crate::re_tools::list_profiles(&state) {
+        Ok(crate::tools::ToolOutput::Json(v)) => Json(v).into_response(),
+        Ok(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+/// `POST /api/profiles {"name", "make"?, "model"?, "year"?, "notes"?, "dbc_text"?, "from"?}`: create and activate.
+async fn profiles_create(State(state): State<Arc<AppState>>, Json(b): Json<Value>) -> Response {
+    match crate::re_tools::activate_profile_tool(&state, &json!({"create": b})) {
+        Ok(crate::tools::ToolOutput::Json(v)) => Json(v).into_response(),
+        Ok(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+/// `POST /api/profiles/active {"id": "vw-golf" | null}`.
+async fn profiles_activate(State(state): State<Arc<AppState>>, Json(b): Json<Value>) -> Response {
+    match state.activate_profile(b["id"].as_str()) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+/// `POST /api/profiles/details {"id", "name"?, "make"?, "model"?, "year"?, "notes"?}`.
+async fn profiles_details(State(state): State<Arc<AppState>>, Json(b): Json<Value>) -> Response {
+    let store = state.profiles.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(store) = store.as_ref() else { return bad("profiles are not enabled".into()) };
+    match b["id"].as_str().ok_or_else(|| "id required".to_string()).and_then(|id| store.update_details(id, &b)) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+/// `GET /api/profiles/dbc?id=vw-golf`: the profile's .dbc as a download.
+async fn profiles_dbc(State(state): State<Arc<AppState>>, Query(q): Query<IdQuery>) -> Response {
+    let store = state.profiles.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(store) = store.as_ref() else { return bad("profiles are not enabled".into()) };
+    match store.dbc_text(&q.id) {
+        Ok(text) => (
+            [(header::CONTENT_TYPE, "application/octet-stream".to_string()),
+             (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{}.dbc\"", q.id))],
+            text,
+        )
+            .into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+async fn wizard_state(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let w = state.wizard.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    Json(json!({"running": w.as_ref().map(|w| json!({"recording": w.recording, "control": w.control, "name": w.name, "located": w.field.is_some()}))}))
+}
+
+/// `POST /api/wizard/start {"control": "steering|accelerator|brake|other", "name": "SteeringAngle", "can_id"?, "unit"?, "min"?, "max"?}`.
+async fn wizard_start(State(state): State<Arc<AppState>>, Json(b): Json<Value>) -> Response {
+    match crate::wizard::start(&state, &b) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => bad(e),
+    }
+}
+
+async fn wizard_cancel(State(state): State<Arc<AppState>>) -> Json<Value> {
+    Json(crate::wizard::cancel(&state))
+}
+
 async fn reset(State(state): State<Arc<AppState>>) -> StatusCode {
     state.engine().reset();
     state.picks().clear();
@@ -226,6 +372,8 @@ async fn bridge(state: Arc<AppState>, mut socket: WebSocket) {
                             Some("pick") => {
                                 if let Err(e) = crate::re_tools::add_pick(&state, &v) {
                                     let _ = socket.send(Message::Text(json!({"type": "error", "message": e}).to_string().into())).await;
+                                } else if v.get("kind").and_then(Value::as_str) == Some("scale") {
+                                    crate::wizard::on_scale_choice(&state, &v);
                                 }
                                 continue;
                             }

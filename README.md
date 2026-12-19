@@ -18,6 +18,29 @@ candleLight / gs_usb adapter ──USB bulk──▶ browser (WebUSB driver) ─
 | `web/gsusb-web/` | **Not committed.** Copy or symlink the gsusb-web driver here (`sdk/web` from gs_usb_user: `gsusb.js`, `simulator.js`). It is GPL-2.0-only; this repo is MIT and only talks to it through its public API. |
 | `scripts/`, `web/test/` | End-to-end checks (`e2e_sim.py`, `e2e_re.py`, `ws_bridge_test.py`, `bridge.integration.mjs`, `re.integration.mjs`). |
 
+## The lab workspace
+
+`web/lab.html` is the reverse-engineering workspace (after capture), with the assistant as one panel of it:
+
+- **Vehicle profiles** (top bar): a profile is a DBC plus make / model / year / notes and the provenance of each
+  signal (how it was found, the recording, the verification). Create one empty, as a copy of the active one, or
+  from a `.dbc` file; switch between them; export the `.dbc`. Stored in `profiles/<id>/` (`profile.json`,
+  `vehicle.dbc`; `--profiles-dir`); the active one decodes the bus, and every schema change
+  (`register_dbc_signal`, `import_dbc`, a wizard result) is saved into it. MCP: `list_profiles`, `activate_profile`.
+- **IDs**: every ID live (rate, DLC, payload with changing bytes highlighted, counter / continuous / event bits,
+  profile coverage, mute), filterable by ID, message or signal name.
+- **Heatmap** of the selected ID: how often each bit changes, counters hatched, the profile's signals framed in
+  colour, changing bits the profile does not explain dashed in red; decoded values with a verification badge;
+  recent payloads.
+- **Find a signal…** (for the active profile): steering wheel or pedal (follow a virtual wheel / bar) or anything
+  else (slider). The server records, locates the ID and the exact field, shows the scale interpretations, registers
+  the user's choice in the profile and verifies it (landmarks for follow runs), and notes the provenance.
+  HTTP: `/api/wizard/start|cancel`, events `{"type":"wizard","stage":...}`.
+
+HTTP API for the page: `/api/bus`, `/api/heatmap?id=`, `/api/layout`, `/api/mute`, `/api/profiles`
+(GET list, POST create+activate), `/api/profiles/active`, `/api/profiles/details`, `/api/profiles/dbc?id=`.
+Test: `node scripts/lab_e2e.mjs --server http://127.0.0.1:8766 [--shots dir]` (a fresh server only).
+
 ## Run
 
 ```bash

@@ -89,6 +89,13 @@ pub fn definitions() -> Vec<Value> {
             "quantity": {"type": "string", "enum": ["steering_angle", "steering_wheel_angle", "road_wheel_angle", "pedal_percent", "vehicle_speed", "engine_rpm", "brake_pressure", "other"]},
             "unit": {"type": "string"}, "name": {"type": "string", "description": "Signal name to register the choice under."},
             "lag_s": lag, "show": {"type": "boolean", "default": false}}}, "annotations": {"readOnlyHint": true}}),
+        json!({"name": "list_profiles", "title": "List vehicle profiles",
+            "description": "Vehicle profiles of the lab (a DBC plus make/model/year/notes and the provenance of each signal: recording, verification). The active one decodes the bus; register_dbc_signal / import_dbc / fit_signal register write into it. Ask the user which vehicle this is before extending a profile.",
+            "inputSchema": {"type": "object", "properties": {}}, "annotations": {"readOnlyHint": true}}),
+        json!({"name": "activate_profile", "title": "Activate a vehicle profile",
+            "description": "Makes a profile the active one: its DBC replaces the current schema (the previous profile was saved as it changed). Or create one: name (+ make, model, year, notes) and optionally dbc_text or from (copy another profile's DBC).",
+            "inputSchema": {"type": "object", "properties": {"id": {"type": "string", "description": "Profile id (list_profiles) to activate."},
+                "create": {"type": "object", "properties": {"name": {"type": "string"}, "make": {"type": "string"}, "model": {"type": "string"}, "year": {"type": "string"}, "notes": {"type": "string"}, "dbc_text": {"type": "string"}, "from": {"type": "string"}}, "required": ["name"]}}}}),
         json!({"name": "get_user_picks", "title": "Fields the user picked live",
         "description": "Fields the user marked with \"This one\" in the lab page's live ranking during a sweep (the GPU/JS ranking scores every field of every ID against the slider in real time and shows gauges for the best ones). Each pick carries the recording, can_id, bit geometry, the reference lag and a provisional scale/offset fitted on the last ~30 s, plus ready-made arguments for the confirmation chain: stop_recording (if still running) -> bitsearch_signal on that ID (final geometry) -> fit_signal with register=true (needs a name) -> verify_signal. A pick is a strong lead, not a result: always run the chain.",
         "inputSchema": {"type": "object", "properties": {"clear": {"type": "boolean", "default": false, "description": "Forget the returned picks."}}}}),
@@ -140,9 +147,32 @@ pub async fn call(state: &Arc<AppState>, name: &str, args: &Value) -> Option<Too
         "obd2_read" => obd2_read(state, args).await,
         "lookup_vehicle_dbc" => lookup_vehicle_dbc(state, args).await,
         "get_user_picks" => get_user_picks(state, args),
+        "list_profiles" => list_profiles(state),
+        "activate_profile" => activate_profile_tool(state, args),
         "propose_scales" => propose_scales(state, args).await,
         _ => return None,
     })
+}
+
+// --- vehicle profiles ---
+
+pub fn list_profiles(state: &Arc<AppState>) -> ToolResult {
+    let store = state.profiles.lock().unwrap_or_else(|p| p.into_inner());
+    let store = store.as_ref().ok_or("profiles are not enabled (server started with --no-persist)")?;
+    Ok(ToolOutput::Json(json!({"active": store.active, "profiles": store.list()})))
+}
+
+pub fn activate_profile_tool(state: &Arc<AppState>, args: &Value) -> ToolResult {
+    let slug = if let Some(c) = args.get("create").filter(|c| c.is_object()) {
+        let mut store = state.profiles.lock().unwrap_or_else(|p| p.into_inner());
+        let store = store.as_mut().ok_or("profiles are not enabled (server started with --no-persist)")?;
+        store.create(c, c["dbc_text"].as_str(), c["from"].as_str())?
+    } else {
+        arg_str(args, "id")?.to_string()
+    };
+    let mut v = state.activate_profile(Some(&slug))?;
+    v["id"] = json!(slug);
+    Ok(ToolOutput::Json(v))
 }
 
 // --- scale interpretations ---
@@ -424,7 +454,7 @@ fn default_excludes(trace: &Trace) -> Vec<u32> {
 
 // --- recordings ---
 
-fn start_recording(state: &Arc<AppState>, args: &Value) -> ToolResult {
+pub fn start_recording(state: &Arc<AppState>, args: &Value) -> ToolResult {
     let name = arg_str(args, "name")?.trim().to_string();
     let mode = args
         .get("reference")
@@ -468,6 +498,7 @@ fn stop_recording(state: &Arc<AppState>, args: &Value) -> ToolResult {
     let name = arg_str(args, "name")?;
     let t = state.engine().stop_recording(name)?;
     state.persist(&t);
+    crate::wizard::on_recording_stopped(state, name);
     state.emit(json!({"type": "reference_ui", "state": "stopped", "recording": name}));
     let mut v = serde_json::to_value(t.info()).map_err(|e| e.to_string())?;
     if t.is_empty() {
@@ -729,14 +760,22 @@ async fn verify_signal(state: &Arc<AppState>, args: &Value) -> ToolResult {
         ref_window_s: opt_f64(args, "ref_window_s"),
     };
     let spec = FieldSpec::from_signal(&sig);
+    let rec_name = t.name.clone();
+    let sig_key = format!("{id_s}/{name}");
     if opt_bool(args, "landmarks") {
         let r = blocking(move || re::scales::verify_landmarks(&t, key, &spec, sig.factor, sig.offset)).await?;
+        if r.verdict == "PASS" {
+            state.note_signal(&sig_key, json!({"verified": "PASS (landmarks)", "recording": rec_name}));
+        }
         return to_json(&r);
     }
     let has_steps = t.reference.iter().any(|r| r.label.as_deref().is_some_and(|l| l.starts_with("step ")));
     let r =
         blocking(move || re::verify::verify(&t, key, &spec, sig.factor, sig.offset, &opts)).await?;
     let mut v = serde_json::to_value(&r).map_err(|e| e.to_string())?;
+    if v["verdict"] == "PASS" {
+        state.note_signal(&sig_key, json!({"verified": format!("PASS ({})", v["mode"].as_str().unwrap_or("reference")), "recording": rec_name}));
+    }
     if has_steps && v["verdict"] != "PASS" {
         v["hint"] = json!("This recording has landmark steps with approximate positions (follow/steps): verify_signal with landmarks=true checks repeatability, order and rest instead of exact values.");
     }

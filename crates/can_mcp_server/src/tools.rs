@@ -366,6 +366,7 @@ pub(crate) fn register_dbc_signal(state: &Arc<AppState>, args: &Value) -> ToolRe
         .unwrap_or_else(|| default_message_name(id, ext));
     let total = engine.dbc.signal_count();
     drop(engine);
+    state.schema_changed();
     state.emit(json!({"type": "dbc", "state": "updated", "signal": name, "can_id": format_can_id(id, ext)}));
     Ok(ToolOutput::Json(json!({
         "registered": name,
@@ -431,6 +432,7 @@ fn import_dbc(state: &Arc<AppState>, args: &Value) -> ToolResult {
     engine.dbc.merge(db);
     let total = engine.dbc.signal_count();
     drop(engine);
+    state.schema_changed();
     state.emit(json!({"type": "dbc", "state": "imported"}));
     Ok(ToolOutput::Json(
         json!({"imported_messages": msgs, "imported_signals": sigs, "dbc_signals": total}),

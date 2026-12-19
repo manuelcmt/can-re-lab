@@ -43,6 +43,10 @@ pub struct AppState {
     pub picks: Mutex<Vec<serde_json::Value>>,
     /// Where finished recordings are saved (one .canrec file each); None: memory only.
     pub data_dir: Mutex<Option<std::path::PathBuf>>,
+    /// Vehicle profiles (None: --no-persist).
+    pub profiles: Mutex<Option<crate::profiles::ProfileStore>>,
+    /// The lab's "find a signal" run in progress.
+    pub wizard: Mutex<Option<crate::wizard::Wizard>>,
 }
 
 impl AppState {
@@ -61,6 +65,8 @@ impl AppState {
             vehicle_index: Mutex::new(None),
             picks: Mutex::new(Vec::new()),
             data_dir: Mutex::new(None),
+            profiles: Mutex::new(None),
+            wizard: Mutex::new(None),
         }
     }
 

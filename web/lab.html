@@ -7,7 +7,54 @@
 <link rel="icon" href="data:,">
 <style>
   :root { color-scheme: light dark; font: 14px/1.4 system-ui, sans-serif; }
-  body { margin: 16px; max-width: 960px; }
+  body { margin: 0; }
+  header { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 8px 14px; border-bottom: 1px solid #8884; position: sticky; top: 0; background: Canvas; z-index: 5; }
+  header h1 { font-size: 18px; margin: 0 8px 0 0; }
+  #profileInfo { font-size: 12px; opacity: .75; }
+  #busStats { font: 12px ui-monospace, monospace; margin-left: auto; }
+  #conn { margin: 0 14px; }
+  #conn > summary { cursor: pointer; padding: 4px 0; }
+  main.ws { display: grid; grid-template-columns: minmax(420px, 1fr) minmax(420px, 1fr); gap: 12px; padding: 10px 14px; align-items: start; }
+  @media (max-width: 1000px) { main.ws { grid-template-columns: 1fr; } }
+  .pane { border: 1px solid #8884; border-radius: 6px; padding: 8px; min-width: 0; }
+  .pane h2 { font-size: 14px; margin: 0 0 6px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+  .tablewrap { max-height: 62vh; overflow: auto; }
+  #idTable { width: 100%; border-collapse: collapse; font-size: 12px; }
+  #idTable th { position: sticky; top: 0; background: Canvas; text-align: left; font-weight: 600; border-bottom: 1px solid #8886; padding: 2px 4px; }
+  #idTable td { padding: 2px 4px; border-bottom: 1px solid #8882; white-space: nowrap; }
+  #idTable tr { cursor: pointer; }
+  #idTable tr.sel { background: #7c3aed22; }
+  #idTable tr.stale { opacity: .45; }
+  #idTable tr.muted td { text-decoration: line-through; opacity: .6; }
+  .mono { font-family: ui-monospace, monospace; } .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .dim { opacity: .5; } .big { font-size: 16px; font-weight: 700; }
+  .payload span { padding: 0 2px; border-radius: 2px; } .hot { background: #f59e0b88; } .warm { background: #f59e0b33; }
+  .cls-C { color: #a16207; } .cls-S { color: #7c3aed; } .cls-E { color: #0891b2; }
+  .todo { color: #dc2626; font-size: 11px; }
+  #heat { border-collapse: separate; border-spacing: 3px; font: 12px ui-monospace, monospace; }
+  #heat th { font-weight: 400; opacity: .6; padding: 0 4px; }
+  #heat td.bit { width: 30px; height: 26px; text-align: center; border-radius: 4px; position: relative;
+    background: color-mix(in srgb, #f97316 calc(var(--heat, 0) * 85%), transparent); }
+  #heat td.bit.cls-C { background: repeating-linear-gradient(45deg, #a1620733 0 4px, transparent 4px 8px); }
+  #heat td.bit.owned { box-shadow: inset 0 0 0 3px var(--sig); }
+  #heat td.bit.todo { outline: 2px dashed #dc2626; outline-offset: -2px; }
+  #detailSignals { list-style: none; padding: 0; margin: 8px 0; font-size: 13px; }
+  #detailSignals li { padding: 2px 0; }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; vertical-align: middle; }
+  .val { font-weight: 600; }
+  .badge { font-size: 11px; padding: 0 5px; border-radius: 8px; background: #8883; }
+  .badge.pass { background: #16a34a33; color: #15803d; } .badge.warn { background: #f59e0b33; color: #b45309; }
+  #history { font-size: 11px; border-collapse: collapse; }
+  #history td { padding: 0 6px 0 0; }
+  .histwrap { max-height: 22vh; overflow: auto; }
+  #assistant { margin: 0 14px 12px; border: 2px solid #7c3aed55; border-radius: 6px; padding: 8px 10px; }
+  #assistant > h2 { font-size: 15px; margin: 0 0 6px; display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; }
+  #wizStatus { font-weight: 600; } .wiz-done { color: #15803d; } .wiz-failed { color: #dc2626; }
+  dialog { border: 1px solid #8886; border-radius: 8px; max-width: 480px; }
+  dialog form { display: grid; gap: 8px; } dialog label { display: grid; gap: 2px; font-size: 13px; }
+  dialog .row { display: flex; gap: 8px; justify-content: flex-end; }
+  .err { color: #dc2626; font-size: 12px; min-height: 1em; }
+  #log { margin: 0 14px 14px; }
   fieldset { margin-bottom: 12px; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   input[type=number] { width: 7em; }
   #prompt { display: none; padding: 14px; margin-bottom: 12px; border-radius: 6px; font-size: 18px; font-weight: 600; }
@@ -41,7 +88,7 @@
   .scale-card.best { border-color: #0891b2; }
   .scale-card .head { font: 700 16px ui-monospace, monospace; }
   .scale-card table { font: 12px ui-monospace, monospace; border-collapse: collapse; }
-  .scale-card td { padding: 1px 4px; } .scale-card td:last-child { text-align: right; font-weight: 600; }
+  .scale-card td { padding: 1px 4px; } .scale-card td:last-child { text-align: right; font-weight: 600; white-space: nowrap; }
   .scale-card .why { font-size: 11px; opacity: .75; }
   .scale-card.chosen { background: #0891b222; }
   #livePanel { border: 2px solid #7c3aed; border-radius: 6px; padding: 10px; margin-bottom: 12px; }
@@ -65,8 +112,41 @@
 </style>
 </head>
 <body>
-<h1>CAN Lab</h1>
+<header>
+  <h1>CAN Lab</h1>
+  <label>Vehicle <select id="profileSel" aria-label="vehicle profile"></select></label>
+  <button id="profileNew" title="Create a vehicle profile: empty, a copy of the active one, or from a .dbc file">New…</button>
+  <button id="profileEdit" title="Edit the active profile's details">Details…</button>
+  <a id="profileExport" href="#" title="Download the active profile's DBC">Export .dbc</a>
+  <span id="profileInfo"></span>
+  <span id="busStats"></span>
+</header>
 
+<main class="ws">
+  <section class="pane" aria-label="IDs on the bus">
+    <h2>IDs <span id="idCount" class="dim"></span>
+      <input id="idFilter" placeholder="filter: ID, message or signal" size="22">
+      <label class="dim"><input id="showMuted" type="checkbox"> show muted</label>
+      <button id="findSignal" style="margin-left:auto">Find a signal…</button></h2>
+    <div class="tablewrap">
+      <table id="idTable"><thead><tr><th>ID</th><th>message</th><th>Hz</th><th>DLC</th><th>payload</th><th title="changing bits: C counter/checksum, S continuous, E event">bits</th><th>profile</th><th title="mute">m</th></tr></thead><tbody></tbody></table>
+    </div>
+  </section>
+  <section class="pane" aria-label="Selected ID">
+    <h2 id="detailHead">Select an ID</h2>
+    <table id="heat" aria-label="bit heatmap: rows are bytes, columns bit 7 to bit 0"></table>
+    <small class="dim">Orange: how often a bit changes · hatched: counter/checksum · coloured frame: a signal of the profile · <span style="color:#dc2626">red dashes</span>: changing, not explained yet</small>
+    <div id="detailTodo" class="todo"></div>
+    <ul id="detailSignals"></ul>
+    <button id="findHere">Find a signal in this ID…</button>
+    <h2 style="margin-top:8px">Recent payloads</h2>
+    <div class="histwrap"><table id="history"></table></div>
+  </section>
+</main>
+
+<section id="assistant" aria-label="Assistant">
+  <h2>Assistant <span id="wizStatus" role="status">Use “Find a signal…” to extend the active profile, or ask the assistant (MCP).</span>
+    <button id="wizCancel" hidden>Cancel run</button></h2>
 <div id="prompt" role="status" aria-live="assertive"></div>
 
 <section id="refPanel" hidden aria-label="Reference input">
@@ -113,6 +193,10 @@
   <table id="liveTable"><thead><tr><th>ID</th><th>bits</th><th>order</th><th title="combined: values, moves and their starts/stops">score</th><th>R²</th><th title="correlation of the moves (d/dt): when and which way it changes">moves r</th><th>Spearman</th><th>lag s</th><th>factor</th><th>offset</th></tr></thead><tbody></tbody></table>
 </section>
 
+</section>
+
+<details id="conn" open>
+<summary>Connection: adapter, server, simulator</summary>
 <fieldset>
   <legend>Adapter</legend>
   <button id="connect">Connect USB adapter…</button>
@@ -145,6 +229,47 @@
   <label><input id="simRight" type="checkbox"> right blinker</label>
   <label title="For trying the live ranking without a car: the reference (slider, or the guided target 0.6 s late) drives the simulated car"><input id="simFollow" type="checkbox"> reference drives the car</label>
 </fieldset>
+</details>
+
+<dialog id="profileDlg" aria-label="New vehicle profile">
+  <form id="profileForm" method="dialog">
+    <strong>New vehicle profile</strong>
+    <label>Name <input id="pfName" required placeholder="e.g. Golf 7 GTI 2016"></label>
+    <div style="display:flex;gap:8px"><label>Make <input id="pfMake" size="10"></label><label>Model <input id="pfModel" size="10"></label><label>Year <input id="pfYear" size="5"></label></div>
+    <label>Notes <input id="pfNotes" placeholder="bus, engine, where the adapter is connected…"></label>
+    <label>Start from <select id="pfFrom"><option value="empty">an empty DBC</option><option value="copy">a copy of the active profile</option><option value="file">a .dbc file</option></select></label>
+    <label id="pfFileRow" hidden>.dbc file <input id="pfFile" type="file" accept=".dbc,text/plain"></label>
+    <div id="pfError" class="err"></div>
+    <div class="row"><button value="cancel" formnovalidate>Cancel</button><button value="ok">Create and use</button></div>
+  </form>
+</dialog>
+
+<dialog id="profileEditDlg" aria-label="Profile details">
+  <form id="profileEditForm" method="dialog">
+    <strong>Profile details</strong>
+    <label>Name <input id="peName" required></label>
+    <div style="display:flex;gap:8px"><label>Make <input id="peMake" size="10"></label><label>Model <input id="peModel" size="10"></label><label>Year <input id="peYear" size="5"></label></div>
+    <label>Notes <input id="peNotes"></label>
+    <div class="row"><button value="cancel" formnovalidate>Cancel</button><button value="ok">Save</button></div>
+  </form>
+</dialog>
+
+<dialog id="wizDlg" aria-label="Find a signal">
+  <form id="wizForm" method="dialog">
+    <strong>Find a signal</strong>
+    <small>The lab records while you operate the control, finds the field, offers the likely scales, and adds your choice to the active profile with a verification.</small>
+    <label>Control <select id="wizControl">
+      <option value="steering">Steering wheel (follow a virtual wheel)</option>
+      <option value="accelerator">Accelerator pedal (follow a pedal bar)</option>
+      <option value="brake">Brake pedal, as a travel / pressure (follow a pedal bar)</option>
+      <option value="other">Something else (track it with a slider)</option></select></label>
+    <label>Signal name <input id="wizName" required pattern="[A-Za-z_][A-Za-z0-9_]*" placeholder="e.g. SteeringAngle"></label>
+    <div id="wizOther" hidden style="display:flex;gap:8px"><label>Unit <input id="wizUnit" size="6"></label><label>Min <input id="wizMin" type="number" value="0"></label><label>Max <input id="wizMax" type="number" value="100"></label></div>
+    <label id="wizIdRow"><span><input id="wizUseId" type="checkbox" checked> prefer ID <input id="wizId" readonly size="10" class="mono"></span></label>
+    <div id="wizError" class="err"></div>
+    <div class="row"><button value="cancel" formnovalidate>Cancel</button><button value="ok">Start</button></div>
+  </form>
+</dialog>
 
 <div id="log" role="log" aria-live="polite"></div>
 
@@ -158,10 +283,14 @@ import { simVehicle, startSimVehicle } from './sim-vehicle.js';
 import { decodeCandidate } from './live-rank-core.js';
 import { GuidedReference } from './guided-ref.js';
 import { StepsReference } from './steps-ref.js';
+import { Workspace } from './workspace.js';
 import { FollowReference } from './follow-ref.js';
 
 const $ = (id) => document.getElementById(id);
 const log = (msg) => { $('log').textContent += `${new Date().toISOString().slice(11, 23)}  ${msg}\n`; $('log').scrollTop = 1e9; };
+// the lab workspace talks to the same server as the bridge (HTTP API next to /ws)
+const workspace = new Workspace({ base: () => $('wsUrl').value.replace(/^ws/, 'http').replace(/\/ws$/, ''), log });
+workspace.start();
 let dev, bridge, stopSim, countdown, sweepTimer, refSent = 0;
 
 // --- live ranking (live-rank-worker.js: WebGPU or JS scorer off the main thread) ---
@@ -598,6 +727,7 @@ function showPrompt(ev) {
 }
 
 function onEvent(ev) {
+  workspace.onEvent(ev);
   if (ev.type === 'capture') showPrompt(ev);
   else if (ev.type === 'reference_ui') showReferencePanel(ev);
   else if (ev.type === 'transmit') log(`transmit request: ${ev.frames.map((f) => `${f.id}#${f.data}`).join(' ')}`);
@@ -607,6 +737,7 @@ function onEvent(ev) {
   else if (ev.type === 'scale_options') showScaleOptions(ev);
   else if (ev.type === 'recording') log(`recording ${ev.recording} ${ev.state}${ev.reason ? ` (${ev.reason})` : ''}`);
   else if (ev.type === 'error') log(`bridge error: ${ev.message}`);
+  else if (ev.type === 'profile') log(`profile ${ev.id ?? '(none)'} active: ${ev.signals} signals`);
 }
 
 async function bringUp(openPromise, sim) {
