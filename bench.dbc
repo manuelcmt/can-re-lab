@@ -21,4 +21,4 @@ BO_ 740 MSG_2E4: 8 Vector__XXX
 CM_ SG_ 416 BrakePedalPressed "capture_action_diff brake_pedal (hardware bench)";
 CM_ SG_ 416 BrakePressureRaw "capture_action_diff brake_pedal (hardware bench); scale unknown";
 CM_ SG_ 501 VehicleSpeed "fit_signal on 'bench-drive' (R2 0.99746, rmse 2.497)";
-CM_ SG_ 740 SteeringAngle "fit_signal on 'steer-holds-1' (R2 1, rmse 0)";
+CM_ SG_ 740 SteeringAngle "fit_signal on 'steer-holds-1' (R2 1, rmse 0); real-car style: follow run 'steer-follow-2', scale x0.1 chosen by the user from propose_scales, verify_signal landmarks PASS";
