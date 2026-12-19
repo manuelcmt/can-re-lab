@@ -6,7 +6,7 @@
 //   cargo run --release -p can_mcp_server -- --listen 127.0.0.1:8766 &   # a server of its own, no --simulate
 //   python3 -m http.server 8000 --bind 127.0.0.1 -d web &
 //   node scripts/live_rank_e2e.mjs --server http://127.0.0.1:8766 [--page http://127.0.0.1:8000/lab.html]
-//        [--browser microsoft-edge] [--scorer auto|cpu] [--mode sweep|guided|steps]
+//        [--browser microsoft-edge] [--scorer auto|cpu] [--mode sweep|guided|steps|follow]
 //
 // It refuses to run against a server that already has a bridge client or frames (e.g. the bench
 // server with a real adapter): it starts recordings and injects simulator traffic.
@@ -23,7 +23,7 @@ const pageUrl = arg('--page', 'http://127.0.0.1:8000/lab.html');
 const browser = arg('--browser', process.env.BROWSER ?? 'microsoft-edge');
 const server = arg('--server', 'http://127.0.0.1:8765');
 const scorer = arg('--scorer', 'auto');
-const mode = arg('--mode', 'sweep'); // sweep: the script moves the slider (throttle); guided: the page animates a steering pattern and the simulated car follows 0.6 s late; steps: landmark steps, a simulated driver confirms each one
+const mode = arg('--mode', 'sweep'); // sweep: the script moves the slider (throttle); guided: the page animates a steering pattern and the simulated car follows 0.6 s late; steps: landmark steps, a simulated driver confirms each one; follow: real-car script without readouts, the virtual wheel moves and the simulated car follows 0.9 s late
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let cleanup = () => {};
 const fail = (msg) => { console.error(`FAIL: ${msg}`); cleanup(); process.exit(1); };
@@ -110,7 +110,20 @@ const STEPS = [
   { say: 'Right to +30 on the readout', value: 30, known: true },
   { say: 'Back to the centre', value: 0, known: true },
 ];
-if (mode === 'steps') {
+const FOLLOW = [
+  { say: 'Centre the wheels (straight ahead)', value: 0, known: true },
+  { say: 'Turn RIGHT to the lock', value: 45, known: false },
+  { say: 'Back to the centre', value: 0, known: true },
+  { say: 'A little LEFT of centre', value: -12, known: false },
+  { say: 'Turn RIGHT to the lock', value: 45, known: false },
+  { say: 'Turn LEFT to the lock', value: -45, known: false },
+  { say: 'A little RIGHT of centre', value: 15, known: false },
+  { say: 'Back to the centre', value: 0, known: true },
+];
+if (mode === 'follow') {
+  await tool('start_recording', { name: rec, reference: 'follow', visual: 'steering', unit: 'deg', min: -45, max: 45, steps: FOLLOW });
+  await until(`!document.getElementById('refGuided').hidden && !!document.querySelector('#refGuided .follow-head') && !!document.querySelector('#refGuided svg')`, 5000, 'the follow wheel');
+} else if (mode === 'steps') {
   await tool('start_recording', { name: rec, reference: 'steps', visual: 'steering', unit: 'deg', min: -45, max: 45, steps: STEPS });
   await until(`!document.getElementById('refSteps').hidden && !!document.querySelector('#refSteps .steps-say')`, 5000, 'the steps panel');
 } else if (mode === 'guided') {
@@ -219,7 +232,12 @@ if (p.can_id === expect.id && winner && !(winner.start_bit === expect.start_bit 
   fail(`bitsearch winner ${winner.start_bit}|${winner.length} signed=${winner.is_signed}, expected ${expect.start_bit}|${expect.length} signed=${expect.signed}`);
 }
 if (consoleErrors.length) fail(`page errors: ${consoleErrors.join(' | ')}`);
-if (mode === 'steps') {
+if (mode === 'steps' || mode === 'follow') {
+  const lm = await tool('propose_scales', { recording: rec, can_id: '0x2E4', start_bit: 0, length: 16, is_signed: true, quantity: 'steering_angle' });
+  console.log(`steering_angle readings: ${lm.options.map((o) => `x${o.factor} ${o.as_quantity ?? ''}`).join(', ')}; warnings ${lm.warnings.length}`);
+  console.log(`landmarks: ${lm.landmarks.map((l) => `${l.label.replace(/^step /, '#')}=${l.raw}`).join(' | ')}`);
+  if (!lm.options.some((o) => o.factor === 1 && o.as_quantity === 'steering_wheel_angle')) fail('x1 as a steering-wheel angle should be offered');
+  if (lm.landmarks.length !== STEPS.length) fail(`${lm.landmarks.length} landmarks, expected ${STEPS.length}`);
   // scale interpretations: as a road-wheel angle the bench reads 0.1 deg/bit; the user picks it in the page
   const ps = await tool('propose_scales', { recording: rec, can_id: '0x2E4', start_bit: 0, length: 16, is_signed: true, quantity: 'road_wheel_angle', name: expect.name, show: true });
   console.log(`propose_scales: ${ps.options.map((o) => `x${o.factor}${o.offset ? `${o.offset > 0 ? '+' : ''}${o.offset}` : ''} (${o.score})`).join(', ')}; landmarks ${ps.landmarks.length}`);
@@ -236,7 +254,7 @@ if (mode === 'steps') {
   if (!choice) fail('the scale choice did not reach the server');
   console.log(`scale choice: ${choice.can_id} x${choice.factor} offset ${choice.offset} ${choice.unit} -> ${choice.confirm_chain[0].tool}`);
   await tool(choice.confirm_chain[0].tool, choice.confirm_chain[0].arguments);
-  const v = await tool('verify_signal', { recording: rec, signal: expect.name, ref_window_s: 1.5 });
+  const v = await tool('verify_signal', { recording: rec, signal: expect.name, ref_window_s: mode === 'follow' ? 1.0 : 1.5 });
   console.log(`verify_signal on the known steps (anchors): ${v.verdict} ${(v.anchors ?? []).map((a) => `${a.value}->${a.decoded}`).join(' ')}`);
   if (v.verdict !== 'PASS') fail('anchor verification failed');
 }

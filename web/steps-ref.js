@@ -33,12 +33,12 @@ export function defaultSteps(visual, min, max) {
       { say: 'Back to the centre', value: 0, known: true },
       turns
         ? { say: 'About a quarter turn LEFT (spokes vertical)', value: -90, known: false }
-        : { say: 'A little to the LEFT', value: Math.round(min * 0.3), known: false },
+        : { say: 'A little LEFT of centre', value: Math.round(min * 0.3), known: false },
       { say: 'Turn RIGHT to the lock', ...lockR },
       { say: 'Turn LEFT to the lock', ...lockL },
       turns
         ? { say: 'About a half turn RIGHT (logo upside down)', value: 180, known: false }
-        : { say: 'A little to the RIGHT', value: Math.round(max * 0.4), known: false },
+        : { say: 'A little RIGHT of centre', value: Math.round(max * 0.4), known: false },
       { say: 'Back to the centre', value: 0, known: true },
     ];
   }

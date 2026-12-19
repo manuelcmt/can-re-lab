@@ -158,6 +158,7 @@ import { simVehicle, startSimVehicle } from './sim-vehicle.js';
 import { decodeCandidate } from './live-rank-core.js';
 import { GuidedReference } from './guided-ref.js';
 import { StepsReference } from './steps-ref.js';
+import { FollowReference } from './follow-ref.js';
 
 const $ = (id) => document.getElementById(id);
 const log = (msg) => { $('log').textContent += `${new Date().toISOString().slice(11, 23)}  ${msg}\n`; $('log').scrollTop = 1e9; };
@@ -172,6 +173,7 @@ const live = {
   refNow: NaN, // the reference value now (slider or guided target), for the gauges' orange mark
   guided: null,
   steps: null,
+  follow: null,
   hover: false, // pointer over the gauges: keep their order so a click lands on the card the user aimed at
   gaugeR2: 0.3, // weaker fields stay in the table but get no gauge
 };
@@ -290,6 +292,7 @@ function renderTable() {
 // gauges follow the bus at display rate, with the scale fitted on the last ranking
 function animateGauges() {
   live.guided?.render();
+  live.follow?.render(performance.now());
   const sw = live.sweep;
   if (sw && live.cards.size) {
     const lo = Number(sw.min ?? 0);
@@ -345,9 +348,10 @@ function stopLive() {
 }
 
 document.addEventListener('keydown', (e) => {
-  if (e.code !== 'Space' || !live.steps || e.target.closest?.('input, textarea, select, button')) return;
+  if (e.code !== 'Space' || !(live.steps || live.follow) || e.target.closest?.('input, textarea, select, button')) return;
   e.preventDefault();
-  live.steps.confirm();
+  if (live.steps) live.steps.confirm();
+  else live.follow.ready();
 });
 
 /** With "reference drives the car" on the lab's own simulator: a simulated driver who starts each
@@ -417,6 +421,7 @@ function showReferencePanel(ev) {
   if (ev.state !== 'started') {
     live.guided = null;
     live.steps = null;
+    live.follow = null;
     $('refPanel').hidden = true;
     log(`recording ${ev.recording} stopped`);
     return;
@@ -428,9 +433,48 @@ function showReferencePanel(ev) {
   for (const id of ['refSweep', 'refGuided', 'refSteps', 'refHolds', 'refEvents']) $(id).hidden = true;
   live.guided = null;
   live.steps = null;
+  live.follow = null;
   const count = () => { $('refCount').textContent = `${refSent} reference samples sent`; };
   const send = (kind, value) => { if (bridge?.sendReference(kind, value)) refSent++; count(); };
-  if (ev.mode === 'steps') {
+  if (ev.mode === 'follow') {
+    $('refGuided').hidden = false;
+    let doneAt = null;
+    const delayed = []; // "reference drives the car": the lab simulator follows like a person, 0.9 s late
+    const f = new FollowReference($('refGuided'), { steps: ev.steps, min: ev.min ?? 0, max: ev.max ?? 100, unit: ev.unit, visual: ev.visual, settle_s: ev.settle_s }, {
+      onSample: (tMs, v) => { if (bridge?.sendReferenceAt('value', v, tMs)) refSent++; count(); },
+      onGap: (tMs) => { bridge?.sendReferenceAt('value', null, tMs); },
+      onMark: (tMs, label) => { bridge?.sendReferenceAt('event', null, tMs, label); log(label); },
+      onAnchor: (tMs, v, label) => { bridge?.sendReferenceAt('anchor', v, tMs, label); },
+      onLive: (tMs, v) => {
+        live.refNow = v;
+        live.worker.postMessage({ type: 'ref', t: tMs / 1000, v });
+        if ($('simFollow').checked && stopSim) {
+          delayed.push([tMs, v]);
+          while (delayed.length > 1 && delayed[1][0] <= tMs - 900) delayed.shift();
+          const lagged = delayed[0][1];
+          if (ev.visual === 'steering') simVehicle.steering = lagged;
+          else simVehicle.throttle = Math.max(0, Math.min(100, ((lagged - f.min) / ((f.max - f.min) || 1)) * 100));
+        }
+      },
+      onDone: () => { doneAt = performance.now(); },
+    });
+    live.follow = f;
+    // the lab's simulated driver centres and presses Ready by itself
+    if ($('simFollow').checked && stopSim) setTimeout(() => {
+      if (ev.visual === 'steering') simVehicle.steering = f.first.value;
+      setTimeout(() => f.ready(), 1200);
+    }, 500);
+    sweepTimer = setInterval(() => {
+      const now = performance.now();
+      f.tick(now);
+      if (doneAt !== null && now - doneAt > 1500) {
+        doneAt = null;
+        if (bridge?.sendGuidedDone(ev.recording)) log(`follow done: recording ${ev.recording} handed to the assistant`);
+      }
+    }, 50);
+    log(`follow: ${f.steps.map((x) => x.say).join(' → ')}`);
+    startLive(ev);
+  } else if (ev.mode === 'steps') {
     $('refSteps').hidden = false;
     let doneAt = null;
     const st = new StepsReference($('refSteps'), { steps: ev.steps, min: ev.min ?? 0, max: ev.max ?? 100, unit: ev.unit, visual: ev.visual }, {

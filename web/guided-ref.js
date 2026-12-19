@@ -23,15 +23,16 @@ export function defaultPattern(min, max) {
 }
 
 /** Piecewise-linear plan: [{t (s from the pattern start), v}] knots, the countdown before t = 0. */
-export function compile(pattern) {
-  const knots = [{ t: -COUNTDOWN_S, v: pattern[0].value }, { t: 0, v: pattern[0].value }];
-  let t = 0;
+export function compile(pattern, countdown = COUNTDOWN_S) {
+  const knots = [{ t: -Math.max(countdown, 0.001), v: pattern[0].value }, { t: 0, v: pattern[0].value }];
+  let t = Math.max(0, pattern[0].hold_s ?? 0);
+  if (t > 0) knots.push({ t, v: pattern[0].value, i: 0 });
   for (let i = 1; i < pattern.length; i++) {
     const p = pattern[i];
     t += Math.max(0.1, p.ramp_s ?? 1.5);
-    knots.push({ t, v: p.value });
+    knots.push({ t, v: p.value, i });
     t += Math.max(0, p.hold_s ?? 2);
-    knots.push({ t, v: p.value });
+    knots.push({ t, v: p.value, i });
   }
   return knots;
 }
@@ -55,21 +56,23 @@ const el = (tag, attrs = {}, parent) => {
 };
 
 export class GuidedReference {
-  constructor(container, { min = 0, max = 100, unit = '', visual = 'bar', pattern = null } = {}) {
+  constructor(container, { min = 0, max = 100, unit = '', visual = 'bar', pattern = null, countdown_s = COUNTDOWN_S } = {}) {
     this.min = Number(min);
     this.max = Number(max);
     this.unit = unit ?? '';
     this.visual = visual ?? 'bar';
     this.pattern = pattern?.length ? pattern : defaultPattern(this.min, this.max);
-    this.knots = compile(this.pattern);
+    this.countdown = countdown_s;
+    this.knots = compile(this.pattern, countdown_s);
     this.endT = this.knots[this.knots.length - 1].t;
+    this.windows = null; // optional [{from, to}] pattern seconds shaded on the timeline (measured holds)
     this.t0 = null;
     this.done = false;
     this.#build(container);
   }
 
   start(now = performance.now()) {
-    this.t0 = now + COUNTDOWN_S * 1000;
+    this.t0 = now + this.countdown * 1000;
   }
 
   /** Seconds from the pattern start (negative during the countdown). */
@@ -85,7 +88,7 @@ export class GuidedReference {
   }
 
   get durationS() {
-    return this.endT + COUNTDOWN_S;
+    return this.endT + this.countdown;
   }
 
   #build(container) {
@@ -131,9 +134,9 @@ export class GuidedReference {
   }
 
   /** Redraws the target and the timeline for `now`. */
-  render(now = performance.now()) {
-    const t = this.elapsed(now);
-    const v = this.value(now);
+  render(now = performance.now(), { idle = false } = {}) {
+    const t = idle ? -0.001 : this.elapsed(now);
+    const v = idle ? this.pattern[0].value : this.value(now);
     const fmt = (x) => `${x > 0 && this.min < 0 ? '+' : ''}${x.toFixed(Math.abs(this.max - this.min) >= 20 ? 0 : 1)}${this.unit ? ` ${this.unit}` : ''}`;
     if (v === null) return;
     if (this.rot) this.rot.setAttribute('transform', `rotate(${v})`); // + = clockwise (right)
@@ -142,12 +145,24 @@ export class GuidedReference {
       this.bar.setAttribute('y', 210 - 200 * f);
       this.bar.setAttribute('height', 200 * f);
     }
-    if (t < 0) {
+    if (t < 0 && this.pattern[0].say) {
+      this.big.textContent = this.pattern[0].say;
+      this.next.textContent = '';
+    } else if (t < 0) {
       this.big.textContent = `Start at ${fmt(v)}`;
       this.next.textContent = `get ready… ${Math.ceil(-t)}`;
     } else if (this.done) {
       this.big.textContent = `Hold ${fmt(v)}`;
       this.next.textContent = 'Pattern done: tell the assistant (or press This one on the matching gauge).';
+    } else if (this.pattern.some((p) => p.say)) {
+      // a script with instructions (follow mode): words, not numbers (a real car has no readout)
+      const k = this.knots.findIndex((x) => x.t > t);
+      const ramping = k > 0 && this.knots[k].v !== this.knots[k - 1].v;
+      const cur = this.pattern[this.knots[k]?.i ?? 0];
+      const nextK = this.knots.slice(k + 1).find((x) => x.i !== this.knots[k].i);
+      const nxt = nextK ? this.pattern[nextK.i] : null;
+      this.big.textContent = ramping ? `→ ${cur.say}` : `Hold: ${cur.say}`;
+      this.next.textContent = ramping ? 'follow the wheel now' : nxt ? `next: ${nxt.say} in ${Math.max(0, this.knots[k].t - t).toFixed(1)} s` : 'last one: hold';
     } else {
       this.big.textContent = fmt(v);
       const k = this.knots.findIndex((x) => x.t > t);
@@ -175,6 +190,9 @@ export class GuidedReference {
     g.globalAlpha = 0.15;
     g.fillStyle = fg;
     if (this.min < 0 && this.max > 0) g.fillRect(0, y(0), W, 1);
+    g.globalAlpha = 0.22;
+    g.fillStyle = '#16a34a';
+    for (const w of this.windows ?? []) g.fillRect(x(w.from), 0, x(w.to) - x(w.from), H);
     g.globalAlpha = 1;
     g.lineWidth = 3;
     g.strokeStyle = '#7c3aed';
