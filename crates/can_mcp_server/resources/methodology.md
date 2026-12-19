@@ -31,7 +31,10 @@ steps=[{say, value, known}]). Script positions a driver can feel or see: centre 
 ordinal), quarter/half turns (+/-90, 180, known: spokes vertical / logo upside down); pedals: released (known),
 floored (ordinal). The user confirms each position and holds 2 s; the server gets the holds with gaps for the moves,
 so identification has no reaction-time drift. Identify with correlate_signal / bitsearch_signal (no ref_window_s),
-calibrate with fit_signal(ref_window_s=1.5) on the known steps, verify both ways.
+calibrate with fit_signal(ref_window_s=1.5) on the known steps, verify both ways. In a real car only the rest states
+(centre, released) are exact: run propose_scales(quantity=..., show=true) and let the user pick the interpretation whose
+landmark readings make sense (e.g. locks +/-450 deg at x1 = steering-wheel angle, +/-45 deg at x0.1 = road-wheel
+angle); register the choice from get_user_picks.
 
 **Live ranking during a sweep:** while the slider is up, the lab page scores every field of every ID
 (start bit x length 4..24 x byte order x sign, +/-3 s lag) against the slider over the last 30 s, on the

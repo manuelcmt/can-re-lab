@@ -63,6 +63,7 @@ Reference-based reverse engineering (continuous signals; methodology in the MCP 
 | `fit_signal(recording, can_id, start_bit, length, ..., register?)` | Theil-Sen scale/offset, bias-gated OEM rounding, rest = 0 anchor, optional registration |
 | `verify_signal(recording, signal)` | PASS / UNCONFIRMED (steady vs moving, wraps, slope/bias; holds; events) |
 | `check_dbc(recording, dbc_text? \| candidate?, expect?)` | Does a ready-made DBC fit this bus (IDs, lengths, counters) and which signals are confirmed |
+| `propose_scales(recording, can_id, start_bit, length, byte_order?, is_signed?, quantity?, unit?, name?, show?)` | Typical OEM factor/offset options with what every landmark would read, ranked for the quantity; `show` lets the user pick in the page |
 | `get_user_picks(clear?)` | Fields the user marked with "This one" in the live ranking, each with a ready-made `confirm_chain` (stop_recording → bitsearch → fit/register → verify) |
 | `lookup_vehicle_dbc(query, year?, download?)` | CSS Electronics vehicle DBC database (800+ cars; needs internet; files keep their own licenses) |
 
@@ -122,6 +123,13 @@ unobserved move in between as a gap (`"value": null`), so correlate/bitsearch se
 value a person can actually read (`known: true`: centre 0, quarter/half turns, a readout) also become anchors, so
 `fit_signal(..., ref_window_s=1.5)` calibrates on them and limits like "lock" stay ordinal. The recording stops by itself
 after the last step. The live ranking meanwhile uses back-filled ramps for the moves.
+
+**Scale interpretations** (`propose_scales(recording, can_id, start_bit, length, ..., quantity?, show?)`): in a real car
+only the rest states are exactly known, so instead of one fitted number (0.0833, offset -0.33) the assistant proposes
+the typical OEM factors, the offset from the rest landmark, and what each landmark of the steps run would read (e.g.
+"right lock +450 deg" at ×1 vs "+45 deg" at ×0.1), ranked by plausibility for the quantity (steering-wheel vs road-wheel
+angle, pedal %, speed, rpm, brake pressure) and closeness to the fit. `show=true` puts them in the lab page as cards; the
+user's **Use this** comes back in `get_user_picks` (kind `scale`) with a ready `register_dbc_signal` call.
 
 **Guided reference** (`start_recording(reference="guided", visual="steering"|"pedal"|"bar", min, max, pattern?)`): instead of
 a slider, the page animates the target (a steering wheel or a bar) through a pattern of ramps and holds, with the next move

@@ -7,8 +7,10 @@
 // and each hold is sent live. The move before a confirmation was not observed (a person waits,
 // moves, then confirms), so for the analysis it is a gap (onGap); only the live ranking gets a
 // back-filled ramp (onSample with backfill = true), good enough to rank. Steps with a value a person can actually read
-// (centre, quarter/half turns, a readout on the bench) are `known` and also get an anchor tag for
-// the calibration (fit_signal with ref_window_s); limits ("lock", "floored") are only ordinal.
+// exactly (the rest states: wheel centred, pedal released; a readout on the bench) are `known` and
+// also get an anchor tag; limits and visual landmarks ("lock", "about a quarter turn") are only
+// approximate. Every step is also marked with an event ("step N: <instruction>[ = value]") so the
+// server can read the field at each landmark and propose scale interpretations (propose_scales).
 //
 //   const s = new StepsReference(container, { steps, min, max, unit, visual }, { onSample, onGap, onAnchor, onDone });
 //   onSample(tMs, value, backfill)   backfill: a guessed ramp, for the live ranking only
@@ -30,12 +32,12 @@ export function defaultSteps(visual, min, max) {
       { say: 'Turn RIGHT to the lock (until it stops)', ...lockR },
       { say: 'Back to the centre', value: 0, known: true },
       turns
-        ? { say: 'A quarter turn LEFT (spokes vertical)', value: -90, known: true }
+        ? { say: 'About a quarter turn LEFT (spokes vertical)', value: -90, known: false }
         : { say: 'A little to the LEFT', value: Math.round(min * 0.3), known: false },
       { say: 'Turn RIGHT to the lock', ...lockR },
       { say: 'Turn LEFT to the lock', ...lockL },
       turns
-        ? { say: 'A half turn RIGHT (logo upside down)', value: 180, known: true }
+        ? { say: 'About a half turn RIGHT (logo upside down)', value: 180, known: false }
         : { say: 'A little to the RIGHT', value: Math.round(max * 0.4), known: false },
       { say: 'Back to the centre', value: 0, known: true },
     ];
@@ -52,7 +54,7 @@ export function defaultSteps(visual, min, max) {
 }
 
 export class StepsReference {
-  constructor(container, { steps, min = 0, max = 100, unit = '', visual = 'bar' } = {}, { onSample = () => {}, onGap = () => {}, onAnchor = () => {}, onDone = () => {} } = {}) {
+  constructor(container, { steps, min = 0, max = 100, unit = '', visual = 'bar' } = {}, { onSample = () => {}, onGap = () => {}, onAnchor = () => {}, onMark = () => {}, onDone = () => {} } = {}) {
     this.min = Number(min);
     this.max = Number(max);
     this.unit = unit ?? '';
@@ -63,7 +65,7 @@ export class StepsReference {
       known: s.known === true,
       hold_s: s.hold_s ?? HOLD_S,
     }));
-    Object.assign(this, { onSample, onGap, onAnchor, onDone });
+    Object.assign(this, { onSample, onGap, onAnchor, onMark, onDone });
     this.i = 0; // current step
     this.phase = 'move'; // move | hold | done
     this.holdEnd = null; // ms
@@ -92,6 +94,7 @@ export class StepsReference {
     }
     this.onSample(now, s.value);
     if (s.known) this.onAnchor(now + ANCHOR_DELAY_S * 1000, s.value, s.say);
+    this.onMark(now, `step ${this.i + 1}: ${s.say}${s.known ? ` = ${s.value}` : ''}`);
     this.confirms.push({ step: this.i, t: now });
     this.phase = 'hold';
     this.holdEnd = now + s.hold_s * 1000;

@@ -78,6 +78,15 @@ pub fn definitions() -> Vec<Value> {
                 "interval_ms": {"type": "integer", "default": 200},
                 "channel": {"type": "integer", "default": 0},
                 "confirm_transmit": {"type": "boolean", "default": false}}}}),
+        json!({"name": "propose_scales", "title": "Propose scale interpretations",
+        "description": "For a located field: proposes the typical OEM factors (1, 0.5, 0.25, 0.1, 0.0625, 0.05, 0.01, ...) with the offset that puts the rest landmark (wheel centred, pedal released) at its value, and what every landmark of a steps recording (locks, 'a little left', ...) would read with each. Ranked by how plausible those readings are for `quantity` and how close the factor is to the reference fit. Use it instead of trusting one fitted number when the reference is approximate (a real car has no angle readout). show=true puts the options in the lab page as cards; the user's choice comes back in get_user_picks (kind 'scale').",
+        "inputSchema": {"type": "object", "required": ["recording", "can_id", "start_bit", "length"], "properties": {
+            "recording": rec, "can_id": can_id, "start_bit": {"type": "integer"}, "length": {"type": "integer"},
+            "byte_order": {"type": "string", "enum": ["little_endian", "big_endian"], "default": "little_endian"},
+            "is_signed": {"type": "boolean", "default": false},
+            "quantity": {"type": "string", "enum": ["steering_wheel_angle", "road_wheel_angle", "pedal_percent", "vehicle_speed", "engine_rpm", "brake_pressure", "other"]},
+            "unit": {"type": "string"}, "name": {"type": "string", "description": "Signal name to register the choice under."},
+            "lag_s": lag, "show": {"type": "boolean", "default": false}}}, "annotations": {"readOnlyHint": true}}),
         json!({"name": "get_user_picks", "title": "Fields the user picked live",
         "description": "Fields the user marked with \"This one\" in the lab page's live ranking during a sweep (the GPU/JS ranking scores every field of every ID against the slider in real time and shows gauges for the best ones). Each pick carries the recording, can_id, bit geometry, the reference lag and a provisional scale/offset fitted on the last ~30 s, plus ready-made arguments for the confirmation chain: stop_recording (if still running) -> bitsearch_signal on that ID (final geometry) -> fit_signal with register=true (needs a name) -> verify_signal. A pick is a strong lead, not a result: always run the chain.",
         "inputSchema": {"type": "object", "properties": {"clear": {"type": "boolean", "default": false, "description": "Forget the returned picks."}}}}),
@@ -128,8 +137,50 @@ pub async fn call(state: &Arc<AppState>, name: &str, args: &Value) -> Option<Too
         "obd2_read" => obd2_read(state, args).await,
         "lookup_vehicle_dbc" => lookup_vehicle_dbc(state, args).await,
         "get_user_picks" => get_user_picks(state, args),
+        "propose_scales" => propose_scales(state, args).await,
         _ => return None,
     })
+}
+
+// --- scale interpretations ---
+
+async fn propose_scales(state: &Arc<AppState>, args: &Value) -> ToolResult {
+    let t = recording(state, args, "recording")?;
+    let can_id = arg_str(args, "can_id")?.to_string();
+    let key = trace_key(&t, &can_id)?;
+    let spec = FieldSpec {
+        start_bit: args.get("start_bit").and_then(Value::as_u64).filter(|v| *v < 512).ok_or("start_bit must be 0..511")? as u16,
+        length: args.get("length").and_then(Value::as_u64).filter(|v| (1..=64).contains(v)).ok_or("length must be 1..64")? as u8,
+        byte_order: byte_order(args)?,
+        is_signed: opt_bool(args, "is_signed"),
+    };
+    let quantity = args.get("quantity").and_then(Value::as_str).filter(|q| *q != "other").map(str::to_string);
+    let unit = args.get("unit").and_then(Value::as_str).map(str::to_string);
+    let lag = opt_f64(args, "lag_s").unwrap_or(0.0);
+    let t2 = t.clone();
+    let r = blocking(move || {
+        // the reference's own factor, for comparison only (an estimate when the reference is a person)
+        let fitted = re::fit::fit_field(&t2, key, &spec, &re::fit::FitOptions { lag_s: lag, no_anchor: true, no_round: true, ..Default::default() })
+            .ok()
+            .map(|f| f.fitted_scale);
+        let mut r = re::scales::propose(&t2, key, &spec, quantity.as_deref(), unit.as_deref(), fitted)?;
+        r.id = can_id_label(key);
+        Ok(r)
+    })
+    .await?;
+    let mut v = serde_json::to_value(&r).map_err(|e| e.to_string())?;
+    if opt_bool(args, "show") {
+        state.emit(json!({"type": "scale_options", "recording": r.recording, "can_id": r.id, "field": r.field,
+            "start_bit": spec.start_bit, "length": spec.length, "byte_order": spec.order_str(), "is_signed": spec.is_signed,
+            "name": args.get("name"), "quantity": r.quantity, "options": r.options, "landmarks": r.landmarks}));
+        v["shown"] = json!(true);
+    }
+    Ok(ToolOutput::Json(v))
+}
+
+fn can_id_label(key: u32) -> String {
+    let (id, ext) = key_parts(key);
+    format_can_id(id, ext)
 }
 
 // --- live-ranking picks ---
@@ -149,19 +200,30 @@ pub fn add_pick(state: &AppState, v: &Value) -> Result<(), String> {
         .filter(|l| (1..=64).contains(l))
         .ok_or("length must be 1..64")?;
     byte_order(v)?;
-    let num = |k: &str| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite());
+    let kind = v.get("kind").and_then(Value::as_str).unwrap_or("field");
     let mut picks = state.picks();
-    // a repeated press on the same field (same recording and geometry) is one pick
-    if picks.iter().any(|p| {
-        p["recording"] == json!(v.get("recording")) && p["can_id"] == json!(can_id) && p["start_bit"] == json!(start_bit)
-            && p["length"] == json!(length) && p["byte_order"] == json!(v.get("byte_order").and_then(Value::as_str).unwrap_or("little_endian"))
-            && p["is_signed"] == json!(v.get("is_signed").and_then(Value::as_bool).unwrap_or(false))
-    }) {
+    // a repeated press on the same field (same recording and geometry; for a scale choice also the
+    // same factor and offset) is one pick
+    let num = |k: &str| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite());
+    let order = v.get("byte_order").and_then(Value::as_str).unwrap_or("little_endian");
+    let signed = v.get("is_signed").and_then(Value::as_bool).unwrap_or(false);
+    let same = |p: &Value| {
+        p["kind"] == json!(kind)
+            && p["recording"] == json!(v.get("recording"))
+            && p["can_id"] == json!(can_id)
+            && p["start_bit"] == json!(start_bit)
+            && p["length"] == json!(length)
+            && p["byte_order"] == json!(order)
+            && p["is_signed"] == json!(signed)
+            && (kind != "scale" || (p["factor"] == json!(num("factor")) && p["offset"] == json!(num("offset"))))
+    };
+    if picks.iter().any(same) {
         return Ok(());
     }
     let seq = picks.last().and_then(|p| p["seq"].as_u64()).unwrap_or(0) + 1;
     let pick = json!({
         "seq": seq,
+        "kind": kind,
         "received_s": round3(state.started.elapsed().as_secs_f64()),
         "recording": v.get("recording").and_then(Value::as_str),
         "can_id": can_id, "start_bit": start_bit, "length": length,
@@ -204,6 +266,18 @@ fn get_user_picks(state: &Arc<AppState>, args: &Value) -> ToolResult {
             let running = rec.as_ref().is_some_and(|r| active.contains(r));
             let lag = p["lag_s"].clone();
             let mut chain = vec![];
+            if p["kind"] == "scale" {
+                let mut reg = json!({"can_id": p["can_id"], "name": p["name"].as_str().unwrap_or("<name>"), "start_bit": p["start_bit"], "length": p["length"],
+                    "byte_order": p["byte_order"], "is_signed": p["is_signed"], "factor": p["factor"], "offset": p["offset"], "replace": true});
+                if let Some(u) = p["unit"].as_str() {
+                    reg["unit"] = json!(u);
+                }
+                chain.push(json!({"tool": "register_dbc_signal", "arguments": reg,
+                    "note": "the user chose this interpretation; verify_signal against a person's reference may disagree in units, check the readings instead"}));
+                p["recording_running"] = json!(false);
+                p["confirm_chain"] = json!(chain);
+                return p;
+            }
             if let Some(r) = &rec {
                 if running {
                     chain.push(json!({"tool": "stop_recording", "arguments": {"name": r}}));

@@ -35,6 +35,15 @@
   .steps-list { font-size: 13px; margin: 6px 0 0; padding-left: 22px; columns: 2; }
   .steps-list li.done { opacity: .45; text-decoration: line-through; }
   .steps-list li.now { font-weight: 700; }
+  #scalePanel { border: 2px solid #0891b2; border-radius: 6px; padding: 10px; margin-bottom: 12px; }
+  #scaleCards { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; margin-top: 8px; }
+  .scale-card { border: 1px solid #8886; border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+  .scale-card.best { border-color: #0891b2; }
+  .scale-card .head { font: 700 16px ui-monospace, monospace; }
+  .scale-card table { font: 12px ui-monospace, monospace; border-collapse: collapse; }
+  .scale-card td { padding: 1px 4px; } .scale-card td:last-child { text-align: right; font-weight: 600; }
+  .scale-card .why { font-size: 11px; opacity: .75; }
+  .scale-card.chosen { background: #0891b222; }
   #livePanel { border: 2px solid #7c3aed; border-radius: 6px; padding: 10px; margin-bottom: 12px; }
   #liveHead { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; }
   #liveBackend { font: 12px ui-monospace, monospace; padding: 1px 6px; border-radius: 4px; background: #7c3aed22; }
@@ -80,6 +89,12 @@
     <small>Press at the moment of each action.</small>
   </div>
   <div id="refCount"></div>
+</section>
+
+<section id="scalePanel" hidden aria-label="Scale interpretations">
+  <div><strong>Which reading makes sense?</strong> <span id="scaleTitle"></span></div>
+  <small>The field is located; its scale is not certain. Each option is a typical OEM encoding: check what your landmarks would read and pick the one that matches the vehicle.</small>
+  <div id="scaleCards"></div>
 </section>
 
 <section id="livePanel" hidden aria-label="Live ranking">
@@ -360,6 +375,41 @@ function simDriver(ev, st) {
   };
 }
 
+function showScaleOptions(ev) {
+  $('scalePanel').hidden = false;
+  $('scaleTitle').textContent = `${ev.can_id} · ${ev.field}${ev.name ? ` · ${ev.name}` : ''}${ev.quantity ? ` · as ${ev.quantity.replaceAll('_', ' ')}` : ''}`;
+  const fmtv = (v) => `${v > 0 ? '+' : ''}${Math.abs(v) >= 100 ? v.toFixed(0) : v.toFixed(1)}`;
+  $('scaleCards').replaceChildren(...ev.options.map((o, i) => {
+    const card = document.createElement('div');
+    card.className = `scale-card${i === 0 ? ' best' : ''}`;
+    const head = document.createElement('div');
+    head.className = 'head';
+    head.textContent = `×${o.factor} ${o.offset ? `${o.offset > 0 ? '+' : '−'} ${Math.abs(o.offset)}` : ''} ${o.unit}`;
+    const table = document.createElement('table');
+    for (const [label, v] of o.readings) {
+      const tr = table.insertRow();
+      tr.insertCell().textContent = label.replace(/^step \d+: /, '');
+      tr.insertCell().textContent = `${fmtv(v)} ${o.unit}`;
+    }
+    const seen = document.createElement('div');
+    seen.className = 'why';
+    seen.textContent = `seen ${fmtv(o.seen[0])} … ${fmtv(o.seen[1])} ${o.unit} · field ${o.field_range[0]} … ${o.field_range[1]}${o.why.length ? ` · ${o.why.join('; ')}` : ''}`;
+    const btn = document.createElement('button');
+    btn.textContent = 'Use this';
+    btn.onclick = () => {
+      const name = ev.name || $('liveName').value.trim() || undefined;
+      if (!bridge?.sendPick({ kind: 'scale', recording: ev.recording, can_id: ev.can_id, start_bit: ev.start_bit, length: ev.length,
+        byte_order: ev.byte_order, is_signed: ev.is_signed, factor: o.factor, offset: o.offset, unit: o.unit, name })) return log('choice not sent: the bridge is disconnected');
+      for (const c of $('scaleCards').children) { c.classList.remove('chosen'); c.querySelector('button').disabled = true; }
+      card.classList.add('chosen');
+      btn.textContent = 'Chosen: sent to the assistant';
+      log(`scale chosen for ${ev.can_id}: ×${o.factor} ${o.offset ? `offset ${o.offset}` : ''} ${o.unit}`);
+    };
+    card.append(head, table, seen, btn);
+    return card;
+  }));
+}
+
 function showReferencePanel(ev) {
   clearInterval(sweepTimer);
   stopLive();
@@ -390,6 +440,7 @@ function showReferencePanel(ev) {
         count();
       },
       onGap: (tMs) => { bridge?.sendReferenceAt('value', null, tMs); },
+      onMark: (tMs, label) => { bridge?.sendReferenceAt('event', null, tMs, label); },
       onAnchor: (tMs, v, label) => { bridge?.sendReferenceAt('anchor', v, tMs, label); },
       onDone: () => { doneAt = performance.now(); },
     });
@@ -495,7 +546,9 @@ function onEvent(ev) {
   else if (ev.type === 'reference_ui') showReferencePanel(ev);
   else if (ev.type === 'transmit') log(`transmit request: ${ev.frames.map((f) => `${f.id}#${f.data}`).join(' ')}`);
   else if (ev.type === 'dbc') log(`DBC ${ev.state}${ev.signal ? `: ${ev.signal} on ${ev.can_id}` : ''}`);
+  else if (ev.type === 'pick' && ev.kind === 'scale') log(`scale choice #${ev.seq} received by the server: ${ev.can_id} ×${ev.factor} offset ${ev.offset} ${ev.unit ?? ''}`);
   else if (ev.type === 'pick') log(`pick #${ev.seq} received by the server: ${ev.can_id} ${ev.start_bit}|${ev.length} ${ev.byte_order}${ev.name ? ` (${ev.name})` : ''}; the assistant confirms it with bitsearch/fit/verify`);
+  else if (ev.type === 'scale_options') showScaleOptions(ev);
   else if (ev.type === 'recording') log(`recording ${ev.recording} ${ev.state}${ev.reason ? ` (${ev.reason})` : ''}`);
   else if (ev.type === 'error') log(`bridge error: ${ev.message}`);
 }

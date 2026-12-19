@@ -11,6 +11,7 @@ pub mod correlate;
 pub mod field;
 pub mod fit;
 pub mod obd2;
+pub mod scales;
 pub mod stats;
 pub mod survey;
 pub mod trace;

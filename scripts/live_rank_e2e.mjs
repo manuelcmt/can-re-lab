@@ -220,6 +220,22 @@ if (p.can_id === expect.id && winner && !(winner.start_bit === expect.start_bit 
 }
 if (consoleErrors.length) fail(`page errors: ${consoleErrors.join(' | ')}`);
 if (mode === 'steps') {
+  // scale interpretations: as a road-wheel angle the bench reads 0.1 deg/bit; the user picks it in the page
+  const ps = await tool('propose_scales', { recording: rec, can_id: '0x2E4', start_bit: 0, length: 16, is_signed: true, quantity: 'road_wheel_angle', name: expect.name, show: true });
+  console.log(`propose_scales: ${ps.options.map((o) => `x${o.factor}${o.offset ? `${o.offset > 0 ? '+' : ''}${o.offset}` : ''} (${o.score})`).join(', ')}; landmarks ${ps.landmarks.length}`);
+  if (ps.options[0].factor !== 0.1) fail('0.1 deg/bit should lead as a road-wheel angle');
+  const lockR = ps.options[0].readings.find(([l]) => /RIGHT to the lock/.test(l));
+  if (!lockR || Math.abs(lockR[1] - 45) > 1) fail(`right lock reads ${lockR?.[1]}`);
+  await until(`document.querySelectorAll('#scaleCards .scale-card').length > 0`, 5000, 'the scale cards');
+  await js(`[...document.querySelectorAll('#scaleCards .scale-card')].find((c) => c.querySelector('.head').textContent.startsWith('×0.1 '))?.querySelector('button').click()`);
+  let choice;
+  for (let i = 0; i < 20 && !choice; i++) {
+    choice = (await tool('get_user_picks')).picks.find((x) => x.kind === 'scale');
+    if (!choice) await sleep(250);
+  }
+  if (!choice) fail('the scale choice did not reach the server');
+  console.log(`scale choice: ${choice.can_id} x${choice.factor} offset ${choice.offset} ${choice.unit} -> ${choice.confirm_chain[0].tool}`);
+  await tool(choice.confirm_chain[0].tool, choice.confirm_chain[0].arguments);
   const v = await tool('verify_signal', { recording: rec, signal: expect.name, ref_window_s: 1.5 });
   console.log(`verify_signal on the known steps (anchors): ${v.verdict} ${(v.anchors ?? []).map((a) => `${a.value}->${a.decoded}`).join(' ')}`);
   if (v.verdict !== 'PASS') fail('anchor verification failed');
