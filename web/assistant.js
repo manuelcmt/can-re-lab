@@ -5,10 +5,13 @@
 // Qwen's <tool_call> convention. Tool results are condensed to short text for a small context.
 
 export const MODELS = [
-  { id: 'Qwen3-4B-q4f16_1-MLC', label: 'Qwen3 4B · 3.5–4.5 GB GPU memory (recommended)' },
+  { id: 'Qwen3-4B-q4f16_1-MLC', label: 'Qwen3 4B · 3.5–4.5 GB free GPU memory (recommended)' },
   { id: 'Qwen3-8B-q4f16_1-MLC', label: 'Qwen3 8B · 6–7 GB (best explanations, slower)' },
-  { id: 'Qwen3-1.7B-q4f16_1-MLC', label: 'Qwen3 1.7B · 2–2.5 GB (light)' },
+  { id: 'Qwen3-1.7B-q4f16_1-MLC', label: 'Qwen3 1.7B · 2–2.7 GB (light)' },
+  { id: 'Qwen3-0.6B-q4f16_1-MLC', label: 'Qwen3 0.6B · 1.5–2 GB (minimal: guidance only)' },
 ];
+// when a model does not fit in the free GPU memory, the next smaller one is tried
+const SMALLER = ['Qwen3-8B', 'Qwen3-4B', 'Qwen3-1.7B', 'Qwen3-0.6B'];
 
 /** The build of a model this GPU can run: 16-bit float shaders when the GPU offers them,
  * otherwise the 32-bit build of the same model (WebLLM ships both). */
@@ -23,15 +26,15 @@ export async function pickBuild(modelId) {
   return { id: f16 ? modelId : modelId.replace('q4f16_1', 'q4f32_1'), gpu: `${info.vendor ?? 'GPU'} ${info.architecture ?? ''}`.trim(), f16 };
 }
 
-const MAX_ROUNDS = 6;
+const MAX_ROUNDS = 3; // tool rounds per turn; the last one must answer in words
 const MAX_TOOL_TEXT = 2400;
 const n = (v, d = 3) => (Number.isFinite(v) ? Number(v.toPrecision(d)) : v);
 const fieldStr = (f) => `${f.start_bit}|${f.length} ${f.byte_order === 'big_endian' ? 'big-endian' : 'little-endian'} ${f.is_signed ? 'signed' : 'unsigned'}`;
 
 export class Assistant {
   /** actions: { selectId(id), pinGauge(signalKey, style), startWizard({control, name, can_id}), state() -> {profile, selected, wizard} } */
-  constructor({ engine, profiles, recordings, actions, onMessage, onStatus }) {
-    Object.assign(this, { engine, profiles, recordings, actions, onMessage, onStatus });
+  constructor({ engine, profiles, recordings, actions, onMessage, onStatus, onBusy }) {
+    Object.assign(this, { engine, profiles, recordings, actions, onMessage, onStatus, onBusy });
     this.llm = null;
     this.model = null;
     this.history = []; // {role, content}
@@ -41,18 +44,36 @@ export class Assistant {
 
   get loaded() { return Boolean(this.llm); }
 
+  /** Loads the model, or the next smaller one when the GPU runs out of memory (other tabs and
+   * apps share it). Returns the model id that runs. */
   async load(modelId) {
     if (!navigator.gpu) throw new Error('this browser has no WebGPU: use a recent Chrome or Edge');
-    const build = await pickBuild(modelId);
-    modelId = build.id;
-    this.onStatus?.(`loading ${modelId} on ${build.gpu}${build.f16 ? '' : ' (no 16-bit shaders: the 32-bit build)'}…`);
     const webllm = await import('./vendor/web-llm.js');
-    const worker = new Worker(new URL('./llm-worker.js', import.meta.url), { type: 'module' });
-    this.llm = await webllm.CreateWebWorkerMLCEngine(worker, modelId, {
-      initProgressCallback: (p) => this.onStatus?.(p.text),
-    }, { context_window_size: 8192 });
-    this.model = modelId;
-    this.onStatus?.(`ready: ${modelId} on ${build.gpu}`);
+    let base = modelId.replace(/-q4f(16|32)_1-MLC$/, '');
+    for (;;) {
+      const build = await pickBuild(`${base}-q4f16_1-MLC`);
+      // 32-bit builds keep 4 bytes per cached value: a shorter context keeps them in memory
+      const context = build.f16 ? 8192 : 4096;
+      this.onStatus?.(`loading ${build.id} on ${build.gpu}${build.f16 ? '' : ' (no 16-bit shaders: the 32-bit build)'}…`);
+      const worker = new Worker(new URL('./llm-worker.js', import.meta.url), { type: 'module' });
+      try {
+        this.llm = await webllm.CreateWebWorkerMLCEngine(worker, build.id, {
+          initProgressCallback: (p) => this.onStatus?.(p.text),
+        }, { context_window_size: context });
+        this.model = build.id;
+        this.context = context;
+        const smaller = base !== modelId.replace(/-q4f(16|32)_1-MLC$/, '');
+        this.onStatus?.(`ready: ${build.id} on ${build.gpu}${smaller ? ` — a smaller model, because the GPU memory was short: its explanations are less reliable. Close GPU-heavy tabs and press Reload for ${modelId.split('-q4')[0]}.` : ''}`);
+        return build.id;
+      } catch (e) {
+        worker.terminate();
+        const oom = /device was lost|out of memory|OOM/i.test(String(e?.message ?? e));
+        const next = SMALLER[SMALLER.indexOf(base) + 1];
+        if (!oom || !next) throw e;
+        this.onStatus?.(`${base} does not fit in the free GPU memory (close other GPU-heavy tabs to use it); trying ${next}…`);
+        base = next;
+      }
+    }
   }
 
   async unload() {
@@ -80,7 +101,7 @@ export class Assistant {
       t('propose_scales', 'Plausible scales for a located field, with what each reads at the recording landmarks.', { ...fld, quantity: { type: 'string', enum: ['steering_angle', 'pedal_percent', 'speed_kmh', 'rpm', 'temperature_c', 'other'] } }, ['recording', 'can_id', 'start_bit', 'length']),
       t('verify', 'Verify a profile signal on a recording (landmarks true for wizard follow runs).', { recording: rec, signal: { type: 'string' }, landmarks: { type: 'boolean' } }, ['recording', 'signal']),
       t('start_wizard', 'Start the guided "find a signal" run: the user follows a virtual steering wheel or pedal (or tracks another control with a slider) while the lab records; the lab then locates the field and asks the user to pick the scale.',
-        { control: { type: 'string', enum: ['steering', 'accelerator', 'brake', 'other'] }, name: { type: 'string', description: 'DBC signal name, e.g. SteeringAngle' }, can_id: id }, ['control', 'name']),
+        { control: { type: 'string', enum: ['steering', 'accelerator', 'brake', 'other'] }, name: { type: 'string', description: 'DBC signal name, e.g. SteeringAngle' }, can_id: { type: 'string', description: 'only if the user named a specific ID; the lab finds the ID itself' } }, ['control', 'name']),
       t('select_id', 'Show one ID in the traffic view (heatmap and history) for the user.', { id }, ['id']),
       t('pin_gauge', 'Save a gauge for a profile signal on the dashboard.', { signal: { type: 'string', description: 'CANID/Name, e.g. 0x2E4/SteeringAngle' }, style: { type: 'string', enum: ['dial', 'bar', 'trend', 'number'] } }, ['signal']),
     ];
@@ -92,8 +113,13 @@ export class Assistant {
       case 'bus_overview': {
         const [s, layout] = await Promise.all([E('bus_summary', { limit: 200 }), E('layout')]);
         const names = new Map(layout.messages.map((m) => [m.id, m.name]));
+        // spelled out: a small model misreads compact codes
+        const kinds = ([c, sb, e]) => {
+          const k = [c && `${c} counter/checksum bits`, sb && `${sb} continuous bits`, e && `${e} event bits`].filter(Boolean);
+          return k.length ? `changing: ${k.join(', ')}` : 'static: no bit has changed';
+        };
         const rows = s.ids.filter((x) => !x.muted && !x.stale).slice(0, 60)
-          .map((x) => `${x.id}${names.has(x.id.split('@')[0]) ? ` (${names.get(x.id.split('@')[0])})` : ''} ${n(x.hz)} Hz dlc ${x.dlc} [${x.data}] changing C${x.dynamic_bits[0]} S${x.dynamic_bits[1]} E${x.dynamic_bits[2]}`);
+          .map((x) => `${x.id}${names.has(x.id.split('@')[0]) ? ` (profile message ${names.get(x.id.split('@')[0])})` : ''}: ${n(x.hz)} Hz, ${x.dlc} bytes [${x.data}], ${kinds(x.dynamic_bits)}`);
         return `${s.active_ids} IDs, ${n(s.frames_per_sec)} frames/s, load ${s.bus_load_pct ?? '?'}%. Profile signals: ${s.dbc_signals}.\n${rows.join('\n')}`;
       }
       case 'inspect_id': {
@@ -157,7 +183,7 @@ export class Assistant {
     }
   }
 
-  #system() {
+  #system(withTools = true) {
     const st = this.actions.state();
     return `You are the assistant of CAN Lab, a browser workbench for reverse engineering a vehicle's CAN bus. You help the user understand the traffic and extend the active vehicle profile (a DBC file).
 
@@ -167,7 +193,8 @@ Ground rules:
 - Bit classes: C = counter or checksum (changes every frame, not a physical value), S = continuous (a quantity that moves smoothly), E = event (flags, buttons, states).
 - Explain briefly and concretely, in the user's language. Short paragraphs, no tables unless asked.
 
-Current state: vehicle profile ${st.profile ?? 'none (ask the user to create one)'}; selected ID ${st.selected ?? 'none'}; wizard ${st.wizard ?? 'idle'}.
+Current state: vehicle profile ${st.profile ?? 'none (ask the user to create one)'}; selected ID ${st.selected ?? 'none'}; wizard ${st.wizard ?? 'idle'}.${withTools ? '' : '\n\nAnswer the user now in plain words, from the information above. Tools are not available for this answer.'}`
+      + (!withTools ? '' : `
 
 # Tools
 
@@ -181,7 +208,7 @@ ${this.tools().map((t) => JSON.stringify(t)).join('\n')}
 For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:
 <tool_call>
 {"name": <function-name>, "arguments": <args-json-object>}
-</tool_call>`;
+</tool_call>`);
   }
 
   /** A user message (or a lab event to comment on). Serialised: one conversation turn at a time. */
@@ -194,49 +221,77 @@ For each function call, return a json object with function name and arguments wi
 
   async #drain() {
     this.busy = true;
+    this.onBusy?.(true);
     while (this.queue.length) {
       const q = this.queue.shift();
-      try { await this.#turn(q.text, q.event); } catch (e) { this.onMessage?.({ role: 'error', text: e.message }); }
+      try { await this.#turn(q.text, q.event); } catch (e) { console.error('assistant turn', e); this.onMessage?.({ role: 'error', text: `${e?.name ?? 'Error'}: ${e?.message || String(e) || 'unknown'}` }); }
       q.resolve();
     }
     this.busy = false;
+    this.onBusy?.(false);
   }
 
   async #turn(text, event) {
     if (!this.llm) throw new Error('load the assistant model first');
     this.onMessage?.({ role: event ? 'event' : 'user', text });
     this.history.push({ role: 'user', content: text });
+    const done = new Map(); // tool calls already run in this turn: a small model tends to repeat them
     for (let round = 0; round < MAX_ROUNDS; round++) {
-      const messages = [{ role: 'system', content: this.#system() }, ...this.#trimmed()];
+      const last = round === MAX_ROUNDS - 1;
+      const system = this.#system(!(last || event));
+      const messages = [{ role: 'system', content: system }, ...this.#fit(system)];
+      // small models follow the last user message more than the system prompt
+      if (last && !event) messages.push({ role: 'user', content: 'Now answer my question in plain words, using the tool results above. Do not call any tool.' });
       const bubble = this.onMessage?.({ role: 'assistant', text: '', streaming: true });
       let out = '';
-      const chunks = await this.llm.chat.completions.create({ messages, stream: true, temperature: 0.3, max_tokens: 900, extra_body: { enable_thinking: false } });
+      const chunks = await this.llm.chat.completions.create({ messages, stream: true, temperature: 0.3, max_tokens: 700, extra_body: { enable_thinking: false } });
       for await (const ch of chunks) {
         out += ch.choices[0]?.delta?.content ?? '';
         bubble?.update(visible(out));
       }
-      const calls = parseToolCalls(out);
-      bubble?.update(visible(out), { done: true, calls: calls.map((c) => c.name) });
+      let calls = (last || event) ? [] : parseToolCalls(out);
+      bubble?.update(visible(out), { done: true });
       this.history.push({ role: 'assistant', content: out });
-      if (!calls.length) return;
+      if (!calls.length) {
+        if (!visible(out) && !last) {
+          // only tool calls we refused, or nothing: ask once more for words
+          this.history.push({ role: 'user', content: 'Answer in plain words now, from the results above.' });
+          continue;
+        }
+        return;
+      }
       const results = [];
+      let fresh = 0;
       for (const c of calls) {
+        const key = `${c.name} ${JSON.stringify(c.arguments ?? {})}`;
         let r;
-        try { r = await this.runTool(c.name, c.arguments ?? {}); } catch (e) { r = `error: ${e.message}`; }
-        r = String(r);
-        if (r.length > MAX_TOOL_TEXT) r = `${r.slice(0, MAX_TOOL_TEXT)}\n…(truncated)`;
-        this.onMessage?.({ role: 'tool', name: c.name, args: c.arguments, text: r });
+        if (done.has(key)) {
+          r = 'You already have this result above. Do not repeat calls: answer the user now.';
+        } else {
+          fresh++;
+          try { r = await this.runTool(c.name, c.arguments ?? {}); } catch (e) { r = `error: ${e.message}`; }
+          r = String(r);
+          if (r.length > MAX_TOOL_TEXT) r = `${r.slice(0, MAX_TOOL_TEXT)}\n…(truncated)`;
+          done.set(key, r);
+          this.onMessage?.({ role: 'tool', name: c.name, args: c.arguments, text: r });
+        }
         results.push(`<tool_response>\n${r}\n</tool_response>`);
       }
       this.history.push({ role: 'user', content: results.join('\n') });
+      if (!fresh) round = MAX_ROUNDS - 2; // only repeats: the next round answers
     }
   }
 
-  /** The recent conversation, within a small context: the last turns, old tool results shortened. */
-  #trimmed() {
-    let h = this.history.slice(-14);
-    while (h.length && h[0].role !== 'user') h = h.slice(1);
-    return h.map((m, i) => (i < h.length - 4 && m.content.startsWith('<tool_response>') ? { ...m, content: `${m.content.slice(0, 500)}…` } : m));
+  /** The recent conversation, within the context window: roughly 3 characters per token, room
+   * for the system prompt and the reply; older tool results shortened first, then old turns dropped. */
+  #fit(system) {
+    const budget = (this.context ?? 4096) * 3 - system.length - 700 * 3;
+    let h = this.history.map((m, i, all) => (i < all.length - 3 && m.content.startsWith('<tool_response>') ? { ...m, content: `${m.content.slice(0, 400)}…` } : m));
+    const size = () => h.reduce((n, m) => n + m.content.length, 0);
+    while (h.length > 1 && size() > budget) h = h.slice(1);
+    while (h.length > 1 && h[0].role !== 'user') h = h.slice(1);
+    if (size() > budget) h = h.map((m) => ({ ...m, content: m.content.slice(-Math.max(500, budget)) }));
+    return h;
   }
 
   reset() { this.history = []; }
@@ -261,13 +316,17 @@ function visible(text) {
 /** A wizard event, as a message for the assistant to explain. */
 export function wizardEventText(ev) {
   if (ev.stage === 'choose') {
-    const c = (ev.candidates ?? []).map((x) => `${x.id} R²=${n(x.r2)}`).join(', ');
-    const o = (ev.options ?? []).slice(0, 5).map((x) => `×${x.factor} ${x.unit}${x.as_quantity ? ` as ${x.as_quantity}` : ''} (reads ${x.readings.map(([l, v]) => `${l.replace(/^step \d+: /, '')}=${n(v)}`).join(', ')})`).join('; ');
-    return `[Lab event] The wizard run for ${ev.name} (${ev.control}) finished recording. Candidate IDs: ${c}. Located field: ${ev.field.can_id} ${fieldStr(ev.field)} (R²=${n(ev.field.r2)}). Scale options shown to the user: ${o}.${(ev.warnings ?? []).length ? ` Warnings: ${ev.warnings.join('; ')}` : ''} Briefly explain to the user what was found and which option reads most plausibly for this vehicle (the user decides). Do not call tools.`;
+    const ids = [...new Map((ev.candidates ?? []).slice().reverse().map((x) => [x.id, x])).values()].reverse().slice(0, 3).map((x) => `${x.id} (R²=${n(x.r2)})`).join(', ');
+    const reads = (o) => {
+      const vals = o.readings.map(([, v]) => v);
+      return `extremes ${n(Math.min(...vals))} … ${n(Math.max(...vals))} ${o.unit}`;
+    };
+    const o = (ev.options ?? []).slice(0, 4).map((x, i) => `${i + 1}) ×${x.factor} ${x.unit}${x.as_quantity ? ` as ${x.as_quantity.replaceAll('_', ' ')}` : ''}: ${reads(x)}`).join('; ');
+    return `[Lab event] The run for ${ev.name} (${ev.control}) is analysed. Best IDs: ${ids}. Field: ${ev.field.can_id} bits ${fieldStr(ev.field)}, fits the movement with R²=${n(ev.field.r2)}. Scale options on screen: ${o}.${(ev.warnings ?? []).length ? ` Warnings: ${ev.warnings.join('; ')}.` : ''} In 3 or 4 sentences, tell the user what was found and how to choose: which extremes are realistic for this vehicle's ${ev.control}. The user decides.`;
   }
   if (ev.stage === 'done') {
-    return `[Lab event] ${ev.name} was added to the profile on ${ev.can_id} (${fieldStr(ev.field)}), verification ${ev.verdict}${ev.reasons?.length ? `: ${ev.reasons.join('; ')}` : ''}. Current value ${n(ev.current_value)} ${ev.unit}. In two sentences, tell the user what this means and a sensible next step. Do not call tools.`;
+    return `[Lab event] ${ev.name} is now in the profile: ${ev.can_id} bits ${fieldStr(ev.field)}, verification ${ev.verdict}${ev.reasons?.length ? ` (${ev.reasons.join('; ')})` : ''}, value now ${n(ev.current_value)} ${ev.unit}. In 2 sentences, say what this means and suggest a next step.`;
   }
-  if (ev.stage === 'failed') return `[Lab event] The wizard run for ${ev.name} failed: ${ev.error}. In two sentences, suggest what the user can check or try. Do not call tools.`;
+  if (ev.stage === 'failed') return `[Lab event] The run for ${ev.name} failed: ${ev.error}. In 2 sentences, suggest what the user can check or try.`;
   return null;
 }

@@ -47,6 +47,7 @@
   .msg.tool { font: 11px ui-monospace, monospace; opacity: .7; padding: 2px 8px; }
   .msg.tool details summary { cursor: pointer; }
   .msg.error { color: #dc2626; }
+  #assistant[data-busy] h2::after { content: ' · thinking…'; font-weight: 400; font-size: 12px; opacity: .7; }
   #aiInput { width: 100%; box-sizing: border-box; resize: vertical; font: inherit; }
   #aiForm { display: flex; flex-direction: column; gap: 4px; }
   .pane { border: 1px solid #8884; border-radius: 6px; padding: 8px; min-width: 0; }
@@ -378,7 +379,9 @@ const assistant = new Assistant({
   },
   onMessage: (m) => chatMessage(m),
   onStatus: (t) => { $('aiStatus').textContent = t; },
+  onBusy: (b) => { $('assistant').toggleAttribute('data-busy', b); $('aiStop').hidden = !b; },
 });
+window.labAssistant = assistant; // for tests and debugging in the console
 (async () => {
   try {
     await engine.ready;
@@ -1005,8 +1008,7 @@ $('aiForm').onsubmit = (e) => {
   if (!assistant.loaded) { $('aiStatus').textContent = 'Load the model first (it runs on your GPU).'; return; }
   localStorage.setItem('canlab.autoload', '1');
   $('aiInput').value = '';
-  $('aiStop').hidden = false;
-  assistant.ask(text).finally(() => { $('aiStop').hidden = !assistant.busy; });
+  assistant.ask(text);
 };
 $('aiInput').onkeydown = (e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); $('aiForm').requestSubmit(); } };
 $('aiStop').onclick = () => assistant.stop();
@@ -1024,7 +1026,7 @@ function chatMessage(m) {
     $('chat').scrollTop = 1e9;
     return null;
   }
-  const div = el('div', { class: `msg ${m.role}` }, m.role === 'event' ? m.text.replace(/^\[Lab event\] /, '').replace(/ (Briefly|In two sentences)[\s\S]*$/, '') : m.text);
+  const div = el('div', { class: `msg ${m.role}` }, m.role === 'event' ? m.text.replace(/^\[Lab event\] /, '').replace(/ In \d( or \d)? sentences[\s\S]*$/, '') : m.text);
   $('chat').append(div);
   $('chat').scrollTop = 1e9;
   return { update: (text, { done } = {}) => {

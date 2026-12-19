@@ -71,7 +71,7 @@ const printChat = async () => {
   for (const l of lines.slice(shown)) console.log(`  | ${l.slice(0, 600)}`);
   shown = lines.length;
 };
-const idle = `document.getElementById('aiStop').hidden && !document.querySelector('#chat .msg.assistant:last-child')?.textContent.endsWith('…')`;
+const idle = `!document.getElementById('assistant').hasAttribute('data-busy')`;
 
 await cdp('Runtime.enable');
 await cdp('Network.enable');
@@ -125,6 +125,8 @@ console.log(`wizard: ${await js(`document.getElementById('wizStatus').textConten
 await until(`['wiz-choose', 'wiz-failed'].includes(document.getElementById('wizStatus').className)`, 180000, 'the analysis');
 console.log(`wizard: ${await js(`document.getElementById('wizStatus').textContent`)}`);
 await sleep(1500);
+await until(`document.querySelectorAll('#chat .msg.event').length >= 1`, 20000, 'the run event');
+await sleep(1000);
 await until(idle, 300000, 'the comment on the options');
 await printChat();
 await shot('options-explained');
@@ -132,11 +134,17 @@ await js(`document.querySelector('#scaleCards .scale-card button').click()`);
 await until(`['wiz-done', 'wiz-failed'].includes(document.getElementById('wizStatus').className)`, 30000, 'the registration');
 console.log(`wizard: ${await js(`document.getElementById('wizStatus').textContent`)}`);
 await sleep(1500);
+await until(`document.querySelectorAll('#chat .msg.event').length >= 2`, 20000, 'the result event');
+await sleep(1000);
 await until(idle, 300000, 'the comment on the result');
 await printChat();
 await shot('result-explained');
 const events = await js(`document.querySelectorAll('#chat .msg.event').length`);
 if (events < 2) fail(`the assistant did not comment on the wizard (${events} events)`);
+const replies = await js(`[...document.querySelectorAll('#chat .msg')].filter((m) => m.previousElementSibling?.classList.contains('event') && m.classList.contains('assistant') && m.textContent.trim().length > 20).length`);
+if (replies < 2) fail(`the assistant's comments on the run are missing or empty (${replies})`);
+const answered = await js(`[...document.querySelectorAll('#chat .msg.assistant')].filter((m) => m.textContent.trim().length > 40).length`);
+if (answered < 4) fail(`too few answers in words (${answered})`);
 if (errors.length) fail(`page errors: ${errors.join(' | ')}`);
 console.log('PASS');
 cleanup();
