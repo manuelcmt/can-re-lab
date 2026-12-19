@@ -83,8 +83,15 @@ try {
   const b = check('busy bus (+100 IDs)', snap2, e2.fields, e2.F, g2, c2);
   say(`  GPU ${gpuMs.toFixed(1)} ms per pass (incl. upload + read-back), CPU ${cpuMs.toFixed(0)} ms`);
   const busySpeedFirst = b.gt[0]?.startsWith('0x1F5:16|16lu');
+  // a reference with gaps (follow / steps holds): every other 2 s unobserved
+  const buf3 = synthetic();
+  for (let i = 0; i < buf3.ref.t.length; i++) if (Math.floor(buf3.ref.t[i] / 2) % 2) buf3.ref.v[i] = NaN;
+  const snap3 = buildSnapshot(buf3);
+  if (!snap3.masked) throw new Error('the gap snapshot is not masked');
+  const e3 = enumerateFields(snap3);
+  const m = check('reference with gaps (masked)', snap3, e3.fields, e3.F, await gpu.score(snap3, e3.fields, e3.F), scoreCpu(snap3, e3.fields, e3.F));
   Object.assign(result, {
-    ok: speedFirst && busySpeedFirst && a.same && b.same && a.maxDiff < 2e-3 && b.maxDiff < 2e-3,
+    ok: speedFirst && busySpeedFirst && a.same && b.same && m.same && a.maxDiff < 2e-3 && b.maxDiff < 2e-3 && m.maxDiff < 2e-3,
     speedFirst, adapter: gpu.info, fields: F, busyFields: e2.F, gpuMs, cpuMs, maxDiff: Math.max(a.maxDiff, b.maxDiff),
   });
   say(result.ok ? 'PASS' : 'FAIL');

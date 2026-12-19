@@ -4,6 +4,7 @@
 //! Spearman, then parsimony among nested candidates. Ported from CSS Electronics'
 //! `bitsearch.py` (MIT), simplified.
 
+use std::collections::BTreeSet;
 use serde::Serialize;
 
 use super::correlate::{analysis_grid, field_series, lags, N_WINDOWS};
@@ -354,18 +355,38 @@ pub fn bitsearch(
         };
         let mut notes = vec![];
         let from = w.spec;
-        if let (Some(lo), Some((_, _, base))) =
-            (widen_lsb(&w.spec, g.width, &changing), fit_at(&w.spec))
-        {
-            if let Some((sc, off, r2)) = fit_at(&lo) {
-                if r2 > base + 1e-9 {
-                    notes.push(format!("{} changing LSB(s) added", lo.length - w.spec.length));
-                    w.spec = lo;
-                    w.scale = round_sig(sc, 6);
-                    w.offset = round_sig(off, 6);
-                    w.r2 = round_to(r2, 4);
+        // up to three LSB steps (to a nibble, then on to the byte boundary)
+        for _ in 0..3 {
+            let Some((_, _, base)) = fit_at(&w.spec) else { break };
+            let mut taken = None;
+            // the strict test, to the byte boundary: the low bits improve the fit
+            if let Some(lo) = widen_lsb(&w.spec, g.width, &changing) {
+                if let Some((sc, off, r2)) = fit_at(&lo).filter(|f| f.2 > base + 1e-9) {
+                    taken = Some((lo, sc, off, r2, "changing LSB(s) added"));
                 }
             }
+            // an approximate reference cannot show the resolution low bits add: judge them on the
+            // bus, one nibble at a time (so a status nibble below the field is judged on its own)
+            if taken.is_none() {
+                let step = widen_nibble(&w.spec, g.width, &changing).or_else(|| widen_lsb(&w.spec, g.width, &changing));
+                if let Some(lo) = step {
+                    if let Some((sc, off, r2)) = fit_at(&lo).filter(|f| f.2 >= base - 0.02) {
+                        let narrow = w.spec.extractor(g.width).map(|ex| field_series(&g, &idx, &ex));
+                        let wide = lo.extractor(g.width).map(|ex| field_series(&g, &idx, &ex));
+                        if let (Some(n), Some(wd)) = (narrow, wide) {
+                            if lsb_behaves(&n, &wd, 20) {
+                                taken = Some((lo, sc, off, r2, "low bits judged on the bus"));
+                            }
+                        }
+                    }
+                }
+            }
+            let Some((lo, sc, off, r2, how)) = taken else { break };
+            notes.push(format!("{} {how}", lo.length - w.spec.length));
+            w.spec = lo;
+            w.scale = round_sig(sc, 6);
+            w.offset = round_sig(off, 6);
+            w.r2 = round_to(r2, 4);
         }
         if let Some(wide) = widen_msb(&g, &w.spec) {
             notes.push(format!(
@@ -463,6 +484,104 @@ fn widen_lsb(spec: &FieldSpec, width: usize, changing: &[bool]) -> Option<FieldS
     })
 }
 
+/// The field extended at its LSB end to the nibble boundary below (Intel order only): a status
+/// nibble may sit under the field in the same byte.
+fn widen_nibble(spec: &FieldSpec, width: usize, changing: &[bool]) -> Option<FieldSpec> {
+    if spec.byte_order != crate::dbc::ByteOrder::LittleEndian {
+        return None;
+    }
+    let lsb = spec.positions(width)?[0];
+    let nib = if lsb % 4 != 0 { lsb - lsb % 4 } else { lsb.checked_sub(4)? };
+    let extra = lsb - nib;
+    if spec.length as u16 + extra > 64 || !(nib..lsb).all(|p| changing.get(p as usize).copied().unwrap_or(false)) {
+        return None;
+    }
+    Some(FieldSpec { start_bit: nib, length: spec.length + extra as u8, ..*spec })
+}
+
+/// Whether the bits below a field behave like its least significant bits on the bus (the grid
+/// series of the narrow and the widened field): while the coarse field holds still (>= `min_hold`
+/// points, its first half being the end of the move) they change on <= 10% of the points, they
+/// change with >= 70% of the coarse field's changes (not a flag on its own schedule), take >= 3
+/// values, and during the moves the widened value goes smoothly (total variation <= 1.25 x the
+/// net change in >= 80% of the moves). Same rule as web/live-rank-core.js `lsbBehaves`.
+pub fn lsb_behaves(narrow: &[f64], wide: &[f64], min_hold: usize) -> bool {
+    let n = narrow.len().min(wide.len());
+    if n < 2 * min_hold {
+        return false;
+    }
+    let mut hold = vec![0u8; n];
+    let mut i = 0;
+    while i < n {
+        let mut j = i;
+        while j + 1 < n && narrow[j + 1] == narrow[i] {
+            j += 1;
+        }
+        if j - i + 1 >= min_hold {
+            hold[i..=j].fill(1);
+            hold[i + min_hold / 2..=j].fill(2);
+        }
+        i = j + 1;
+    }
+    let (mut pts, mut changes) = (0usize, 0usize);
+    for i in 1..n {
+        if hold[i] == 2 && hold[i - 1] == 2 && narrow[i] == narrow[i - 1] {
+            pts += 1;
+            if wide[i] != wide[i - 1] {
+                changes += 1;
+            }
+        }
+    }
+    if pts < min_hold || changes as f64 > 0.1 * pts as f64 {
+        return false;
+    }
+    let Some(ratio) = (0..n).find(|&i| narrow[i] != 0.0).map(|i| (wide[i] / narrow[i]).abs().round()) else { return false };
+    if ratio < 2.0 {
+        return false;
+    }
+    let s2 = 2f64.powi(ratio.log2().round() as i32);
+    let low = |i: usize| wide[i].rem_euclid(s2);
+    let distinct: BTreeSet<i64> = (0..n).map(|i| low(i) as i64).collect();
+    if distinct.len() < 3 {
+        return false;
+    }
+    let (mut coarse, mut both) = (0usize, 0usize);
+    for i in 1..n {
+        if narrow[i] != narrow[i - 1] {
+            coarse += 1;
+            if low(i) != low(i - 1) {
+                both += 1;
+            }
+        }
+    }
+    if coarse < 5 || (both as f64) < 0.7 * coarse as f64 {
+        return false;
+    }
+    let (mut moves, mut smooth) = (0usize, 0usize);
+    let mut i = 0;
+    while i < n {
+        if hold[i] != 0 {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while j + 1 < n && hold[j + 1] == 0 {
+            j += 1;
+        }
+        let (a, b) = (i.saturating_sub(1), (j + 1).min(n - 1));
+        let tv: f64 = (a + 1..=b).map(|k| (wide[k] - wide[k - 1]).abs()).sum();
+        let net = (wide[b] - wide[a]).abs();
+        if net >= 4.0 * s2 {
+            moves += 1;
+            if tv <= 1.25 * net {
+                smooth += 1;
+            }
+        }
+        i = j + 1;
+    }
+    moves >= 2 && smooth as f64 >= 0.8 * moves as f64
+}
+
 /// The field extended at its MSB end to the byte boundary, if every frame's added bits equal the
 /// sign bit (signed) or 0 (unsigned), i.e. the wider field decodes to the same values.
 fn widen_msb(g: &Group, spec: &FieldSpec) -> Option<FieldSpec> {
@@ -540,6 +659,45 @@ mod tests {
         let w = r.winner.unwrap();
         assert_eq!((w.start_bit, w.length, w.is_signed), (0, 16, true), "{}", r.decision);
         assert!((w.scale - 0.1).abs() < 0.002, "{}", r.decision);
+    }
+
+    /// A follow run: holds only (the moves are gaps), the plan's values approximate.
+    fn follow_trace(flag_nibble: bool) -> Trace {
+        use crate::re::trace::{RefKind, RefSample};
+        let truth = [0.0, 45.0, 0.0, -24.0, 45.0, -45.0, 9.0, 0.0, 30.0, -10.0];
+        let plan = [0.0, 45.0, 0.0, -12.0, 45.0, -45.0, 15.0, 0.0, 20.0, -12.0];
+        let mut t = Trace::new("follow");
+        let seg = 3.5;
+        for i in 0..3500u64 {
+            let ts = i as f64 * 0.01;
+            let k = ((ts / seg) as usize).min(truth.len() - 1);
+            let into = ts - k as f64 * seg;
+            let prev = truth[k.saturating_sub(1)];
+            let deg = if into < 1.2 { prev + (truth[k] - prev) * (0.5 - 0.5 * (std::f64::consts::PI * into / 1.2).cos()) } else { truth[k] };
+            let raw: u16 = if flag_nibble {
+                let flags = [3u16, 9, 5, 12, 6][((ts / 2.3) as usize) % 5];
+                ((((deg * 2.0).round() as i16) << 4) as u16) | flags
+            } else {
+                (deg * 10.0).round() as i16 as u16
+            };
+            t.push(i * 10_000, key_of(0x2E4, false, 0), &[raw as u8, (raw >> 8) as u8, 0, 0, 0, 0, 0, 0]);
+            if i % 5 == 0 {
+                let v = if into >= 1.8 { plan[k] } else { f64::NAN };
+                t.add_reference(RefSample { t_us: i * 10_000, kind: RefKind::Value, value: v, label: None });
+            }
+        }
+        t
+    }
+
+    #[test]
+    fn widens_low_bits_by_their_behaviour_with_an_approximate_reference() {
+        let r = bitsearch(&follow_trace(false), key_of(0x2E4, false, 0), &BitsearchOptions::default()).unwrap();
+        let w = r.winner.unwrap();
+        assert_eq!((w.start_bit, w.length, w.is_signed), (0, 16, true), "{}", r.decision);
+        // a status nibble below the field stays out
+        let r = bitsearch(&follow_trace(true), key_of(0x2E4, false, 0), &BitsearchOptions::default()).unwrap();
+        let w = r.winner.unwrap();
+        assert_eq!((w.start_bit, w.length, w.is_signed), (4, 12, true), "{}", r.decision);
     }
 
     #[test]

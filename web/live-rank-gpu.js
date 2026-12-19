@@ -15,7 +15,7 @@ const RING = 16; // ring buffer for the field's k-step differences: k <= 7
 const WG = 64;
 
 const SHADER = /* wgsl */ `
-struct Params { n: u32, lags: u32, fields: u32, k: u32, w0: f32, w1: f32, w2: f32, pad: f32 }
+struct Params { n: u32, lags: u32, fields: u32, k: u32, w0: f32, w1: f32, w2: f32, masked: f32 }
 @group(0) @binding(0) var<uniform> P: Params;
 @group(0) @binding(1) var<storage, read> words: array<u32>;
 @group(0) @binding(2) var<storage, read> idInfo: array<vec2<u32>>;   // (word base, words per row)
@@ -23,6 +23,8 @@ struct Params { n: u32, lags: u32, fields: u32, k: u32, w0: f32, w1: f32, w2: f3
 @group(0) @binding(4) var<storage, read> yc: array<f32>;             // 3 * lags * n: value rows, then d/dt and d2/dt2 effective references
 @group(0) @binding(5) var<storage, read> vary: array<f32>;           // 3 * lags: sum of squares of each reference row (feature)
 @group(0) @binding(6) var<storage, read_write> out: array<vec2<f32>>;
+@group(0) @binding(7) var<storage, read> mask: array<f32>;           // masked: lags * n, 1 where the reference was observed
+@group(0) @binding(8) var<storage, read> nvalid: array<f32>;         // masked: observed points per lag
 
 fn bit_at(base: u32, p: u32) -> u32 {
   return (words[base + (p >> 5u)] >> (p & 31u)) & 1u;
@@ -44,6 +46,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   let rows = 3u * P.lags;
   for (var l = 0u; l < rows; l++) { sxy[l] = 0.0; }
   var ring: array<f32, ${RING}>;
+  // masked (a reference with gaps): per-lag sums of x and x^2 over the observed points
+  var smx: array<f32, ${MAX_LAGS}>;
+  var smxx: array<f32, ${MAX_LAGS}>;
+  let masked = P.masked > 0.5;
+  for (var l = 0u; l < P.lags; l++) { smx[l] = 0.0; smxx[l] = 0.0; }
   let k = P.k;
   let R = 2u * k + 1u;
   var sx = 0.0;
@@ -82,21 +89,34 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
       s1 += d1; q1 += d1 * d1; s2 += d2; q2 += d2 * d2;
     }
     for (var l = 0u; l < rows; l++) { sxy[l] += x * yc[l * P.n + i]; }
+    if (masked) {
+      for (var l = 0u; l < P.lags; l++) {
+        let m = mask[l * P.n + i];
+        smx[l] += m * x;
+        smxx[l] += m * x * x;
+      }
+    }
   }
   let n = f32(P.n);
   let m = f32(max(P.n, 2u * k + 2u) - 2u * k);
   let vf = vec3<f32>(sxx - sx * sx / n, max(0.0, q1 - s1 * s1 / m), max(0.0, q2 - s2 * s2 / m));
-  let wsum = P.w0 + P.w1 + P.w2;
   var best = 0.0;
   var bestL = 0u;
   if (vf.x > 0.0) {
     for (var l = 0u; l < P.lags; l++) {
       if (vary[l] <= 0.0) { continue; }
+      var vfl = vf;
+      if (masked) {
+        let nl = nvalid[l];
+        vfl.x = select(0.0, smxx[l] - smx[l] * smx[l] / nl, nl > 0.0);
+      }
       var r = vec3<f32>(0.0, 0.0, 0.0);
       for (var c = 0u; c < 3u; c++) {
         let vy = vary[c * P.lags + l];
-        if (vy > 0.0 && vf[c] > 0.0) { r[c] = sxy[c * P.lags + l] / sqrt(vf[c] * vy); }
+        if (vy > 0.0 && vfl[c] > 0.0) { r[c] = sxy[c * P.lags + l] / sqrt(vfl[c] * vy); }
       }
+      // only the features the reference has at this lag count (combineScore's active list)
+      let wsum = P.w0 + select(0.0, P.w1, vary[P.lags + l] > 0.0) + select(0.0, P.w2, vary[2u * P.lags + l] > 0.0);
       // combineScore: a derivative term counts only when it agrees in sign with the values
       var sg = sign(r.x);
       if (sg == 0.0) { sg = sign(r.y); }
@@ -185,20 +205,22 @@ export class GpuScorer {
 
     const params = new ArrayBuffer(32);
     new Uint32Array(params, 0, 4).set([snap.N, snap.L, F, snap.derivK]);
-    new Float32Array(params, 16, 4).set([...snap.weights, 0]);
+    new Float32Array(params, 16, 4).set([...snap.weights, snap.masked ? 1 : 0]);
     dev.queue.writeBuffer(this.params, 0, params);
     const bWords = this.#upload('words', words);
     const bInfo = this.#upload('info', info.length ? info : new Uint32Array(4));
     const bFields = this.#upload('fields', fields.subarray(0, F * 4));
     const bYc = this.#upload('yc', snap.yc);
     const bVary = this.#upload('vary', Float32Array.from(snap.fvar));
+    const bMask = this.#upload('mask', snap.maskF32 ?? new Float32Array(4));
+    const bNvalid = this.#upload('nvalid', Float32Array.from(snap.nValid));
     const outBytes = F * 8;
     const bOut = this.#buf('out', outBytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
     const bRead = this.#buf('read', outBytes, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST);
 
     const bind = dev.createBindGroup({
       layout: this.pipeline.getBindGroupLayout(0),
-      entries: [this.params, bWords, bInfo, bFields, bYc, bVary, bOut].map((buffer, binding) => ({ binding, resource: { buffer } })),
+      entries: [this.params, bWords, bInfo, bFields, bYc, bVary, bOut, bMask, bNvalid].map((buffer, binding) => ({ binding, resource: { buffer } })),
     });
     const enc = dev.createCommandEncoder();
     const pass = enc.beginComputePass();

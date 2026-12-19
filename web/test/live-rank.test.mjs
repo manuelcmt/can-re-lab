@@ -140,3 +140,50 @@ test('behaviour matching: moves (d/dt) beat a drift that only shares the trend',
   assert.ok(margin(values) < 0.12, 'the drift is a close competitor on values alone');
   assert.ok(margin(moves) > 0.2, 'the moves separate them');
 });
+
+test('a reference with gaps (follow holds) is scored on the holds only, full width', () => {
+  // the person follows a plan; only the settled part of each hold is a reference sample, the moves
+  // are gaps. The plan's values are approximate ("a little left": -12, done at -24).
+  const truth = [0, 45, 0, -24, 45, -45, 9, 0, 30, -10];
+  const plan = [0, 45, 0, -12, 45, -45, 15, 0, 20, -12];
+  const buf = new RollingBuffer();
+  const seg = 3.5;
+  for (let i = 0; i < 3500; i++) {
+    const ts = i * 0.01;
+    const k = Math.floor(ts / seg);
+    const into = ts - k * seg;
+    const prev = truth[Math.max(0, k - 1)];
+    const deg = into < 1.2 ? prev + (truth[k] - prev) * (0.5 - 0.5 * Math.cos(Math.PI * into / 1.2)) : truth[k];
+    const st = Math.round(deg * 10) & 0xffff;
+    buf.pushFrame(ts, 0x2e4, 0, Uint8Array.of(st & 0xff, st >> 8, (i & 15) | 0x40, 0, 0, 0, 0, 0));
+    if (i % 5 === 0) buf.pushReference(ts, into >= 1.8 ? plan[k] : null);
+  }
+  const r = rankCpu(buf);
+  assert.ok(!r.error, r.error);
+  const c = r.ranked[0];
+  assert.deepEqual([c.id, c.start_bit, c.length, c.is_signed], ['0x2E4', 0, 16, true], JSON.stringify(r.ranked.slice(0, 3).map(({ positions, ...x }) => x)));
+  assert.ok(Math.abs(c.lag_s) <= 0.2, `lag ${c.lag_s}`);
+  assert.ok(c.r2 > 0.85, `r2 ${c.r2}`);
+});
+
+test('a slow flag nibble below a field is not taken as its low bits', () => {
+  const truth = [0, 45, 0, -24, 45, -45, 9, 0, 30, -10];
+  const plan = [0, 45, 0, -12, 45, -45, 15, 0, 20, -12];
+  const buf = new RollingBuffer();
+  const seg = 3.5;
+  for (let i = 0; i < 3500; i++) {
+    const ts = i * 0.01;
+    const k = Math.floor(ts / seg);
+    const into = ts - k * seg;
+    const prev = truth[Math.max(0, k - 1)];
+    const deg = into < 1.2 ? prev + (truth[k] - prev) * (0.5 - 0.5 * Math.cos(Math.PI * into / 1.2)) : truth[k];
+    const flags = [3, 9, 5, 12, 6][Math.floor(ts / 2.3) % 5]; // a status nibble on its own schedule
+    const raw = ((Math.round(deg * 2) << 4) | flags) & 0xffff;
+    buf.pushFrame(ts, 0x2e4, 0, Uint8Array.of(raw & 0xff, raw >> 8, 0, 0, 0, 0, 0, 0));
+    if (i % 5 === 0) buf.pushReference(ts, into >= 1.8 ? plan[k] : null);
+  }
+  const r = rankCpu(buf);
+  assert.ok(!r.error, r.error);
+  const c = r.ranked[0];
+  assert.deepEqual([c.id, c.start_bit, c.length, c.is_signed], ['0x2E4', 4, 12, true], JSON.stringify(r.ranked.slice(0, 3).map(({ positions, ...x }) => x)));
+});

@@ -13,23 +13,35 @@ import { GuidedReference } from './guided-ref.js';
 import { defaultSteps } from './steps-ref.js';
 
 const START_HOLD_S = 2; // the start position, held after Ready (an anchor window)
+// a bigger move (a fraction d of the range: lock to lock is 1) takes a person longer to make and to
+// settle after; defaults per step: ramp 1.2 + 1.5 d, hold 4 + 3 d, left out of the hold 1.5 + 1.5 d
 const HOLD_S = 4;
-const RAMP_S = 1.5;
+const HOLD_PER_RANGE_S = 3;
+const RAMP_S = 1.2;
+const RAMP_PER_RANGE_S = 1.5;
 const SETTLE_S = 1.5;
+const SETTLE_PER_RANGE_S = 1.5;
 
 export class FollowReference {
   constructor(container, { steps, min = 0, max = 100, unit = '', visual = 'bar', settle_s } = {}, cbs = {}) {
     this.min = Number(min);
     this.max = Number(max);
     this.visual = visual ?? 'bar';
-    const all = (steps?.length ? steps : defaultSteps(this.visual, this.min, this.max)).map((s) => ({
-      say: s.say ?? `Go to ${s.value}`, value: Number(s.value), known: s.known === true,
-      hold_s: Math.max(2, s.hold_s ?? HOLD_S), ramp_s: Math.max(0.3, s.ramp_s ?? RAMP_S),
-    }));
+    const range = Math.abs(this.max - this.min) || 1;
+    const src = steps?.length ? steps : defaultSteps(this.visual, this.min, this.max);
+    this.settle = Math.max(0.3, Number(settle_s ?? SETTLE_S));
+    const all = src.map((s, i) => {
+      const d = i === 0 ? 0 : Math.min(1, Math.abs(Number(s.value) - Number(src[i - 1].value)) / range);
+      return {
+        say: s.say ?? `Go to ${s.value}`, value: Number(s.value), known: s.known === true,
+        hold_s: Math.max(2, s.hold_s ?? HOLD_S + HOLD_PER_RANGE_S * d),
+        ramp_s: Math.max(0.3, s.ramp_s ?? RAMP_S + RAMP_PER_RANGE_S * d),
+        settle_s: this.settle + SETTLE_PER_RANGE_S * d,
+      };
+    });
     // the first step is the start position the user sets by themselves
     this.first = all[0];
     this.steps = all;
-    this.settle = Math.max(0.3, Number(settle_s ?? SETTLE_S));
     this.cb = { onSample() {}, onGap() {}, onAnchor() {}, onMark() {}, onLive() {}, onDone() {}, ...cbs };
     // the guided wheel: start hold, then one ramp + hold per further step
     const pattern = [{ value: this.first.value, hold_s: START_HOLD_S, say: this.first.say },
@@ -48,7 +60,7 @@ export class FollowReference {
     let t = START_HOLD_S;
     for (let k = 1; k < all.length; k++) {
       t += all[k].ramp_s;
-      this.windows.push({ from: t + this.settle, to: t + all[k].hold_s, i: k });
+      this.windows.push({ from: t + Math.min(all[k].settle_s, all[k].hold_s - 1), to: t + all[k].hold_s, i: k });
       t += all[k].hold_s;
     }
     this.endT = t;

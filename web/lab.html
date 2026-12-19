@@ -441,13 +441,20 @@ function showReferencePanel(ev) {
     let doneAt = null;
     const delayed = []; // "reference drives the car": the lab simulator follows like a person, 0.9 s late
     const f = new FollowReference($('refGuided'), { steps: ev.steps, min: ev.min ?? 0, max: ev.max ?? 100, unit: ev.unit, visual: ev.visual, settle_s: ev.settle_s }, {
-      onSample: (tMs, v) => { if (bridge?.sendReferenceAt('value', v, tMs)) refSent++; count(); },
-      onGap: (tMs) => { bridge?.sendReferenceAt('value', null, tMs); },
+      // the live ranking gets what the server gets: the measured holds, gaps for the moves
+      onSample: (tMs, v) => {
+        if (bridge?.sendReferenceAt('value', v, tMs)) refSent++;
+        live.worker.postMessage({ type: 'ref', t: tMs / 1000, v });
+        count();
+      },
+      onGap: (tMs) => {
+        bridge?.sendReferenceAt('value', null, tMs);
+        live.worker.postMessage({ type: 'ref', t: tMs / 1000, v: null });
+      },
       onMark: (tMs, label) => { bridge?.sendReferenceAt('event', null, tMs, label); log(label); },
       onAnchor: (tMs, v, label) => { bridge?.sendReferenceAt('anchor', v, tMs, label); },
       onLive: (tMs, v) => {
         live.refNow = v;
-        live.worker.postMessage({ type: 'ref', t: tMs / 1000, v });
         if ($('simFollow').checked && stopSim) {
           delayed.push([tMs, v]);
           while (delayed.length > 1 && delayed[1][0] <= tMs - 900) delayed.shift();
@@ -479,12 +486,16 @@ function showReferencePanel(ev) {
     let doneAt = null;
     const st = new StepsReference($('refSteps'), { steps: ev.steps, min: ev.min ?? 0, max: ev.max ?? 100, unit: ev.unit, visual: ev.visual }, {
       onSample: (tMs, v, backfill) => {
+        if (backfill) return; // a guessed ramp: neither the server nor the live ranking use it
         live.refNow = v;
-        if (!backfill && bridge?.sendReferenceAt('value', v, tMs)) refSent++;
+        if (bridge?.sendReferenceAt('value', v, tMs)) refSent++;
         live.worker.postMessage({ type: 'ref', t: tMs / 1000, v });
         count();
       },
-      onGap: (tMs) => { bridge?.sendReferenceAt('value', null, tMs); },
+      onGap: (tMs) => {
+        bridge?.sendReferenceAt('value', null, tMs);
+        live.worker.postMessage({ type: 'ref', t: tMs / 1000, v: null });
+      },
       onMark: (tMs, label) => { bridge?.sendReferenceAt('event', null, tMs, label); },
       onAnchor: (tMs, v, label) => { bridge?.sendReferenceAt('anchor', v, tMs, label); },
       onDone: () => { doneAt = performance.now(); },

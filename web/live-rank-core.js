@@ -30,12 +30,30 @@ export const DEFAULTS = Object.freeze({
 });
 
 /** Combined score of the value, d/dt and d2/dt2 correlations at one lag (see DEFAULTS). */
-export function combineScore(r0, r1, r2, w = DEFAULTS.featWeights) {
+export function combineScore(r0, r1, r2, w = DEFAULTS.featWeights, active = [true, true, true]) {
   const sg = r0 !== 0 ? Math.sign(r0) : Math.sign(r1);
   let s = w[0] * r0 * r0;
   if (r1 * sg > 0) s += w[1] * r1 * r1;
   if (r2 * sg > 0) s += w[2] * r2 * r2;
-  return sg * Math.sqrt(s / (w[0] + w[1] + w[2]));
+  // a feature the reference does not have at this lag (no moves observed) does not count
+  const ws = (active[0] ? w[0] : 0) + (active[1] ? w[1] : 0) + (active[2] ? w[2] : 0);
+  return ws > 0 ? sg * Math.sqrt(s / ws) : 0;
+}
+
+/** Sum and sum of squares of x over the observed points of lag l (all points without a mask). */
+function maskedMoments(snap, l, x) {
+  const { N, mask } = snap;
+  if (!mask) return null;
+  let sx = 0;
+  let sxx = 0;
+  const off = l * N;
+  for (let i = 0; i < N; i++) {
+    if (!mask[off + i]) continue;
+    sx += x[i];
+    sxx += x[i] * x[i];
+  }
+  const n = snap.nValid[l];
+  return { mean: n ? sx / n : 0, v: n ? sxx - (sx * sx) / n : 0 };
 }
 
 /**
@@ -131,10 +149,14 @@ export class RollingBuffer {
     if (t > this.now) this.now = t;
   }
 
+  /** A reference sample; v null / NaN marks a gap (the control is moving, not observed) until
+   * the next sample: the scorers then use only the observed parts (holds), like the server. */
   pushReference(t, v) {
-    if (!Number.isFinite(v)) return;
+    const x = v === null || v === undefined ? NaN : Number(v);
+    if (Number.isNaN(x) && (!this.ref.v.length || Number.isNaN(this.ref.v[this.ref.v.length - 1]))) return;
+    if (!Number.isNaN(x) && !Number.isFinite(x)) return;
     this.ref.t.push(t);
-    this.ref.v.push(v);
+    this.ref.v.push(x);
     if (t > this.now) this.now = t;
   }
 
@@ -198,27 +220,42 @@ export function buildSnapshot(buf, opts = {}) {
   const yc64 = new Float64Array(L * N);
   const vary = new Float64Array(L);
   const refMeans = new Float64Array(L);
+  // a reference with gaps (follow / steps: only the holds are observed): per-lag masks, the
+  // centred reference is 0 outside them and every statistic is taken over the observed points
+  const masked = r.v.some(Number.isNaN);
+  const mask = masked ? new Float64Array(L * N) : null;
+  const nValid = new Float64Array(L).fill(N);
   let moved = false;
   for (let l = 0; l < L; l++) {
     let j = 0;
     let sum = 0;
+    let n = 0;
     const row = yc64.subarray(l * N, (l + 1) * N);
     for (let i = 0; i < N; i++) {
       j = holdAt(r.t, r.v, grid[i] + lags[l], Math.max(j, 0));
-      row[i] = j < 0 ? r.v[0] : r.v[j];
-      sum += row[i];
+      const v = j < 0 ? (masked ? NaN : r.v[0]) : r.v[j];
+      if (Number.isNaN(v)) {
+        row[i] = 0;
+        continue;
+      }
+      if (mask) mask[l * N + i] = 1;
+      row[i] = v;
+      sum += v;
+      n++;
     }
-    const m = sum / N;
+    nValid[l] = n;
+    const m = n ? sum / n : 0;
     refMeans[l] = m;
     let v = 0;
     for (let i = 0; i < N; i++) {
+      if (mask && !mask[l * N + i]) continue;
       row[i] -= m;
       v += row[i] * row[i];
     }
-    vary[l] = v;
-    if (v > 0) moved = true;
+    vary[l] = n >= Math.max(20, o.minGrid) ? v : 0;
+    if (vary[l] > 0) moved = true;
   }
-  if (!moved) return { error: 'the slider has not moved in the window' };
+  if (!moved) return { error: masked ? 'collecting: not enough observed holds yet' : 'the slider has not moved in the window' };
 
   const ids = [];
   for (const s of buf.ids.values()) {
@@ -271,14 +308,17 @@ export function buildSnapshot(buf, opts = {}) {
   }
   // value rows, then the d/dt and d2/dt2 effective references (see derivRefs): 3L rows of N
   const k = Math.max(1, Math.round(o.derivK));
-  const { z, varz } = derivRefs(yc64, L, N, k);
+  // with gaps the observed parts are holds: the reference does not move inside them, so the
+  // derivative features carry nothing (their weight drops out of the score)
+  const { z, varz } = masked ? { z: new Float64Array(2 * L * N), varz: new Float64Array(2 * L) } : derivRefs(yc64, L, N, k);
   const feats = new Float64Array(3 * L * N);
   feats.set(yc64, 0);
   feats.set(z, L * N);
   const fvar = new Float64Array(3 * L);
   fvar.set(vary, 0);
   fvar.set(varz, L);
-  return { N, grid, lags, L, yc64, yc: Float32Array.from(feats), feats, fvar, derivK: k, weights: o.featWeights, vary, refMeans, ids, now };
+  return { N, grid, lags, L, yc64, yc: Float32Array.from(feats), feats, fvar, derivK: k, weights: o.featWeights, vary, refMeans, ids, now,
+    masked, mask, maskF32: mask ? Float32Array.from(mask) : null, nValid };
 }
 
 /** Bit positions MSB first (value significance descending), or null if the field does not fit. */
@@ -420,7 +460,7 @@ export function scoreCpu(snap, fields, F) {
       for (let l = 0; l < L; l++) {
         if (!(fvar[l] > 0)) continue;
         const r = [0, 0, 0];
-        const vf = [vx, v1, v2];
+        const vf = [snap.masked ? maskedMoments(snap, l, x).v : vx, v1, v2];
         for (let c = 0; c < 3; c++) {
           const vy = fvar[c * L + l];
           if (!(vy > 0) || !(vf[c] > 0)) continue;
@@ -429,7 +469,7 @@ export function scoreCpu(snap, fields, F) {
           for (let i = 0; i < N; i++) d += x[i] * feats[off + i];
           r[c] = d / Math.sqrt(vf[c] * vy);
         }
-        const sc = combineScore(r[0], r[1], r[2], weights);
+        const sc = combineScore(r[0], r[1], r[2], weights, [true, fvar[L + l] > 0, fvar[2 * L + l] > 0]);
         if (Math.abs(sc) > Math.abs(best) + 1e-9) {
           best = sc;
           bestL = l;
@@ -515,29 +555,43 @@ function exactCandidate(snap, id, idIndex, startBit, length, bigEndian, signed, 
   for (let l = 0; l < L; l++) {
     if (!(vary[l] > 0)) continue;
     const r = [0, 0, 0];
+    const vfl = snap.masked ? [maskedMoments(snap, l, xc).v, v1, v2] : vf;
     for (let c = 0; c < 3; c++) {
       const vy = fvar[c * L + l];
-      if (!(vy > 0) || !(vf[c] > 0)) continue;
+      if (!(vy > 0) || !(vfl[c] > 0)) continue;
       let d = 0;
       const off = (c * L + l) * N;
       for (let i = 0; i < N; i++) d += xc[i] * feats[off + i];
-      r[c] = d / Math.sqrt(vf[c] * vy);
+      r[c] = d / Math.sqrt(vfl[c] * vy);
     }
-    const sc = combineScore(r[0], r[1], r[2], weights);
+    const sc = combineScore(r[0], r[1], r[2], weights, [true, fvar[L + l] > 0, fvar[2 * L + l] > 0]);
     if (Math.abs(sc) > Math.abs(best) + 1e-12) {
       best = sc;
       bestR = r;
       bestL = l;
     }
   }
-  const y = yc64.subarray(bestL * N, (bestL + 1) * N);
+  let y = yc64.subarray(bestL * N, (bestL + 1) * N);
   // ref (centred) = a * x + b: physical = factor * raw + offset, back on the reference scale
+  let xs = x;
+  let mxl = mx;
+  let vxl = vx;
+  if (snap.masked) {
+    // over the observed points of the chosen lag only
+    const keep = [];
+    for (let i = 0; i < N; i++) if (snap.mask[bestL * N + i]) keep.push(i);
+    xs = Float64Array.from(keep, (i) => x[i]);
+    y = Float64Array.from(keep, (i) => y[i]);
+    mxl = xs.reduce((a, b) => a + b, 0) / (xs.length || 1);
+    vxl = xs.reduce((a, b) => a + (b - mxl) ** 2, 0);
+    if (!(vxl > 0)) return null;
+  }
   let sxy = 0;
-  for (let i = 0; i < N; i++) sxy += (x[i] - mx) * y[i];
-  const factor = sxy / vx;
+  for (let i = 0; i < xs.length; i++) sxy += (xs[i] - mxl) * y[i];
+  const factor = sxy / vxl;
   const refMean = snap.refMeans[bestL];
-  const offset = refMean - factor * mx;
-  const spearman = pearson(ranks(x), ranks(y));
+  const offset = refMean - factor * mxl;
+  const spearman = pearson(ranks(xs), ranks(y));
   const nbits = new Set(pos);
   return {
     id: id.label,
@@ -560,6 +614,95 @@ function exactCandidate(snap, id, idIndex, startBit, length, bigEndian, signed, 
     offset,
     positions: pos,
   };
+}
+
+/**
+ * Whether the bits below a field behave like its least significant bits, judged on the bus alone
+ * (an approximate reference cannot show the resolution they add): while the coarse field holds
+ * still (>= 1 s; its first half second is the end of the move) they barely change (<= 10% of the
+ * points: not a counter, not noise), during the
+ * moves the widened value goes smoothly from start to end (total variation <= 1.25 x the net
+ * change in >= 80% of the moves: no noise riding on it), they change with >= 70% of the coarse
+ * field's changes (not a flag on its own schedule), and they take >= 3 values.
+ */
+export function lsbBehaves(narrow, wide, minHold = 20) {
+  const N = narrow.length;
+  const holdFlags = new Uint8Array(N);
+  for (let i = 0; i < N;) {
+    let j = i;
+    while (j + 1 < N && narrow[j + 1] === narrow[i]) j++;
+    if (j - i + 1 >= minHold) holdFlags.fill(1, i, j + 1);
+    // the first half second of a hold is the end of the move (decelerating inside one coarse step)
+    if (j - i + 1 >= minHold) holdFlags.fill(2, i + Math.floor(minHold / 2), j + 1);
+    i = j + 1;
+  }
+  let holdPts = 0;
+  let holdChanges = 0;
+  for (let i = 1; i < N; i++) {
+    if (holdFlags[i] === 2 && holdFlags[i - 1] === 2 && narrow[i] === narrow[i - 1]) {
+      holdPts++;
+      if (wide[i] !== wide[i - 1]) holdChanges++;
+    }
+  }
+  if (holdPts < minHold || holdChanges > 0.1 * holdPts) return false;
+  const low = new Set();
+  // the low part itself: wide - narrow * scale, with scale = 2^bits (from the data's ratio)
+  let scale = 0;
+  for (let i = 0; i < N && !scale; i++) if (narrow[i] !== 0) scale = Math.round(Math.abs(wide[i] / narrow[i]));
+  let s2 = 0;
+  if (scale >= 2) {
+    s2 = 2 ** Math.round(Math.log2(scale));
+    low.clear();
+    for (let i = 0; i < N; i++) low.add(((wide[i] % s2) + s2) % s2);
+    if (low.size < 3) return false;
+  } else return false;
+  // a real LSB changes nearly every time the coarse part does (a status flag or a slow
+  // nibble next to the field changes on its own schedule)
+  const lowOf = (i) => ((wide[i] % s2) + s2) % s2;
+  let coarse = 0;
+  let both = 0;
+  for (let i = 1; i < N; i++) {
+    if (narrow[i] === narrow[i - 1]) continue;
+    coarse++;
+    if (lowOf(i) !== lowOf(i - 1)) both++;
+  }
+  if (coarse < 5 || both < 0.7 * coarse) return false;
+  let moves = 0;
+  let smooth = 0;
+  for (let i = 0; i < N;) {
+    if (holdFlags[i]) { i++; continue; }
+    let j = i;
+    while (j + 1 < N && !holdFlags[j + 1]) j++;
+    const a = Math.max(0, i - 1);
+    const b = Math.min(N - 1, j + 1);
+    let tv = 0;
+    for (let k = a + 1; k <= b; k++) tv += Math.abs(wide[k] - wide[k - 1]);
+    const net = Math.abs(wide[b] - wide[a]);
+    if (net >= 4 * (2 ** Math.round(Math.log2(scale)))) {
+      moves++;
+      if (tv <= 1.25 * net) smooth++;
+    }
+    i = j + 1;
+  }
+  return moves >= 2 && smooth >= 0.8 * moves;
+}
+
+/**
+ * LSB-side widening judged on the bus (see lsbBehaves), for when the reference is too approximate
+ * to show the resolution the low bits add (a coarser slice can even fit it a little better by
+ * chance), one nibble at a time so a status nibble under the field is judged on its own. Intel
+ * byte order only. Returns the widened candidate or null.
+ */
+function widenOnBus(snap, id, k, c, w, signed) {
+  // one nibble at a time (so a status nibble below the field is judged on its own)
+  const nib = c.start_bit % 4 ? c.start_bit - (c.start_bit % 4) : c.start_bit - 4;
+  if (nib < 0) return null;
+  const t = exactCandidate(snap, id, k, nib, c.length + (c.start_bit - nib), false, signed, c.lagIndex);
+  if (!t || t.length > 32 || t.r2 < c.r2 - 0.02) return null;
+  const isCounter = (p) => (id.counter[p >> 5] >>> (p & 31)) & 1;
+  if (t.positions.some(isCounter)) return null;
+  const series = (cand) => Float64Array.from({ length: snap.N }, (_, i) => fieldValue(id.words, id.W, i, cand.positions, signed));
+  return lsbBehaves(series(c), series(t)) ? { ...t, widened: 'low bits judged on the bus' } : null;
 }
 
 const isAligned = (c) => (c.length % 8 === 0 && (c.byte_order === 'big_endian' ? c.start_bit % 8 === 7 : c.start_bit % 8 === 0) ? 1 : 0);
@@ -591,9 +734,15 @@ export function recheck(snap, fields, F, scores, opts = {}) {
     // the same values (sign extension / always 0), LSB-side bits only when they improve the fit
     // (more resolution of the same value; a counter or flag below adds noise and is left out)
     for (const side of ['msb', 'lsb']) {
-      const a = completions(id, c.start_bit, c.length, big)[side];
-      const w = a && exactCandidate(snap, id, k, a.startBit, a.length, big, signed, c.lagIndex);
-      if (w && (side === 'msb' ? Math.abs(w.r2 - c.r2) < 1e-9 : w.r2 > c.r2 + 1e-9)) c = w;
+      // the LSB side may widen in steps (to a nibble, then on to the byte boundary below)
+      for (let step = 0; step < 3; step++) {
+        const a = completions(id, c.start_bit, c.length, big)[side];
+        const w = a && exactCandidate(snap, id, k, a.startBit, a.length, big, signed, c.lagIndex);
+        const before = c;
+        if (w && (side === 'msb' ? Math.abs(w.r2 - c.r2) < 1e-9 : w.r2 > c.r2 + 1e-9)) c = w;
+        else if (side === 'lsb' && !big) c = widenOnBus(snap, id, k, c, w, signed) ?? c;
+        if (c === before || side === 'msb') break;
+      }
     }
     if (c.score * c.score >= o.minR2) cands.push(c);
   }

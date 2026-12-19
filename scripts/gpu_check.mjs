@@ -26,8 +26,16 @@ let seq = 0;
 const pending = new Map();
 ws.onmessage = (m) => { const d = JSON.parse(m.data); pending.get(d.id)?.(d); };
 const cdp = (method, params = {}) => new Promise((r) => { const id = ++seq; pending.set(id, r); ws.send(JSON.stringify({ id, method, params })); });
+await cdp('Runtime.enable');
+const errs = [];
+ws.addEventListener('message', (m) => {
+  const d = JSON.parse(m.data);
+  if (d.method === 'Runtime.consoleAPICalled' && ['error', 'warning'].includes(d.params.type)) errs.push(d.params.args.map((a) => a.value ?? a.description).join(' '));
+  if (d.method === 'Runtime.exceptionThrown') errs.push(d.params.exceptionDetails.exception?.description ?? d.params.exceptionDetails.text);
+});
+process.on('exit', () => { if (errs.length) console.log('page errors:\n  ' + errs.slice(0, 10).join('\n  ')); });
 await cdp('Page.navigate', { url: page });
-for (let i = 0; i < 240; i++) {
+for (let i = 0; i < 120; i++) {
   const r = await cdp('Runtime.evaluate', { expression: 'document.title', returnByValue: true });
   const t = r.result?.result?.value ?? '';
   if (t.startsWith('RESULT ')) {
@@ -39,6 +47,8 @@ for (let i = 0; i < 240; i++) {
   }
   await sleep(500);
 }
-console.log('FAIL: no result in 120 s');
+const log = await cdp('Runtime.evaluate', { expression: "document.getElementById('out')?.textContent ?? ''", returnByValue: true });
+console.log(log.result?.result?.value ?? '');
+console.log('FAIL: no result in 60 s');
 cleanup();
 process.exit(1);
