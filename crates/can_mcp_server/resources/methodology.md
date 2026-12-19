@@ -26,6 +26,14 @@ Every analysis compares raw data with a reference:
    the real value continuously. reference="holds" shows tag buttons for steady known values.
 3. **Offline:** import_trace with a webCAN CSV / candump log and an optional sidecar CSV (epoch;kind;label;value).
 
+**Live ranking during a sweep:** while the slider is up, the lab page scores every field of every ID
+(start bit x length 4..24 x byte order x sign, +/-3 s lag) against the slider over the last 30 s, on the
+GPU (WebGPU) or in JavaScript, and shows live gauges for the best fields with a provisional scale. The user
+presses "This one" on the gauge that follows the real value; get_user_picks returns it with a ready-made
+confirm_chain (stop_recording -> bitsearch_signal -> fit_signal register -> verify_signal). In a wizard:
+start the sweep, tell the user to watch the gauges and press "This one", poll get_user_picks, then run the
+chain. A pick is a lead: the chain decides.
+
 Two excitations: a **sweep** to identify (continuous variation makes ranking discriminating and reveals the
 full field width) and **holds** to calibrate (clean anchors for scale/offset). For a discrete state, holds only.
 

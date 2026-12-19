@@ -24,10 +24,13 @@ pub fn definitions() -> Vec<Value> {
     let ids = json!({"type": "array", "items": {"type": "string"}});
     vec![
         json!({"name": "start_recording", "title": "Start recording",
-        "description": "Starts recording every frame (full payload, all channels) plus a time-aligned reference into a named recording. reference: 'sweep' shows a slider in the lab page (user tracks the real value continuously: identification), 'holds' shows tag buttons for steady known values (calibration / discrete states), 'events' shows an event button (momentary actions), 'none' for OBD2/decoded-signal references or baselines. Tell the user what to do; stop with stop_recording.",
+        "description": "Starts recording every frame (full payload, all channels) plus a time-aligned reference into a named recording. reference: 'guided' (preferred for continuous signals) animates a target in the lab page (a steering wheel for visual='steering', a bar otherwise) moving through `pattern` and the user follows it on the real control; the plan itself is the reference and the lag search absorbs the reaction time. 'sweep' shows a slider in the lab page (user tracks the real value continuously: identification), 'holds' shows tag buttons for steady known values (calibration / discrete states), 'events' shows an event button (momentary actions), 'none' for OBD2/decoded-signal references or baselines. Tell the user what to do; stop with stop_recording.",
         "inputSchema": {"type": "object", "required": ["name"], "properties": {
             "name": {"type": "string"},
-            "reference": {"type": "string", "enum": ["sweep", "holds", "events", "none"], "default": "none"},
+            "reference": {"type": "string", "enum": ["guided", "sweep", "holds", "events", "none"], "default": "none"},
+            "visual": {"type": "string", "enum": ["steering", "pedal", "bar"], "description": "guided: what the page animates. Default bar."},
+            "pattern": {"type": "array", "description": "guided: targets in order, each {\"value\": n, \"ramp_s\"?: 1.5, \"hold_s\"?: 2}; the first is the start position (held during a 3 s countdown). Default: a staircase over min..max crossing the middle several times.",
+                "items": {"type": "object", "required": ["value"], "properties": {"value": {"type": "number"}, "ramp_s": {"type": "number"}, "hold_s": {"type": "number"}}}},
             "prompt": {"type": "string", "description": "Instruction shown to the user, e.g. 'Slowly turn the steering wheel lock to lock and track the angle with the slider'."},
             "unit": {"type": "string"}, "min": {"type": "number"}, "max": {"type": "number"},
             "states": {"type": "array", "items": {"type": "number"}, "description": "Values offered as hold buttons, e.g. [0, 1] or [0, 25, 50, 75, 100]."}
@@ -73,6 +76,9 @@ pub fn definitions() -> Vec<Value> {
                 "interval_ms": {"type": "integer", "default": 200},
                 "channel": {"type": "integer", "default": 0},
                 "confirm_transmit": {"type": "boolean", "default": false}}}}),
+        json!({"name": "get_user_picks", "title": "Fields the user picked live",
+        "description": "Fields the user marked with \"This one\" in the lab page's live ranking during a sweep (the GPU/JS ranking scores every field of every ID against the slider in real time and shows gauges for the best ones). Each pick carries the recording, can_id, bit geometry, the reference lag and a provisional scale/offset fitted on the last ~30 s, plus ready-made arguments for the confirmation chain: stop_recording (if still running) -> bitsearch_signal on that ID (final geometry) -> fit_signal with register=true (needs a name) -> verify_signal. A pick is a strong lead, not a result: always run the chain.",
+        "inputSchema": {"type": "object", "properties": {"clear": {"type": "boolean", "default": false, "description": "Forget the returned picks."}}}}),
         json!({"name": "lookup_vehicle_dbc", "title": "Vehicle DBC lookup", "description": "Searches the CSS Electronics vehicle DBC database (800+ cars): which broadcast CAN DBCs, UDS requests and OBD2 PIDs exist for a make/model/year. download=true fetches the year's DBC files as candidates for check_dbc / import_dbc. A downloaded DBC is a lead, not a result: run check_dbc first. Needs internet access.",
             "inputSchema": {"type": "object", "required": ["query"], "properties": {"query": {"type": "string", "description": "make and model, e.g. \"kia ev6\", or a key like \"kia-ev6\""}, "year": {"type": "integer"}, "download": {"type": "boolean", "default": false}}}}),
     ]
@@ -119,8 +125,111 @@ pub async fn call(state: &Arc<AppState>, name: &str, args: &Value) -> Option<Too
         "check_dbc" => check_dbc(state, args).await,
         "obd2_read" => obd2_read(state, args).await,
         "lookup_vehicle_dbc" => lookup_vehicle_dbc(state, args).await,
+        "get_user_picks" => get_user_picks(state, args),
         _ => return None,
     })
+}
+
+// --- live-ranking picks ---
+
+/// Validates and queues a "This one" pick from the lab page; tells the browsers it arrived.
+pub fn add_pick(state: &AppState, v: &Value) -> Result<(), String> {
+    let can_id = v.get("can_id").and_then(Value::as_str).ok_or("pick needs can_id")?;
+    parse_key(can_id).ok_or_else(|| format!("invalid can_id '{can_id}'"))?;
+    let start_bit = v
+        .get("start_bit")
+        .and_then(Value::as_u64)
+        .filter(|b| *b < 512)
+        .ok_or("start_bit must be 0..511")?;
+    let length = v
+        .get("length")
+        .and_then(Value::as_u64)
+        .filter(|l| (1..=64).contains(l))
+        .ok_or("length must be 1..64")?;
+    byte_order(v)?;
+    let num = |k: &str| v.get(k).and_then(Value::as_f64).filter(|x| x.is_finite());
+    let mut picks = state.picks();
+    // a repeated press on the same field (same recording and geometry) is one pick
+    if picks.iter().any(|p| {
+        p["recording"] == json!(v.get("recording")) && p["can_id"] == json!(can_id) && p["start_bit"] == json!(start_bit)
+            && p["length"] == json!(length) && p["byte_order"] == json!(v.get("byte_order").and_then(Value::as_str).unwrap_or("little_endian"))
+            && p["is_signed"] == json!(v.get("is_signed").and_then(Value::as_bool).unwrap_or(false))
+    }) {
+        return Ok(());
+    }
+    let seq = picks.last().and_then(|p| p["seq"].as_u64()).unwrap_or(0) + 1;
+    let pick = json!({
+        "seq": seq,
+        "received_s": round3(state.started.elapsed().as_secs_f64()),
+        "recording": v.get("recording").and_then(Value::as_str),
+        "can_id": can_id, "start_bit": start_bit, "length": length,
+        "byte_order": v.get("byte_order").and_then(Value::as_str).unwrap_or("little_endian"),
+        "is_signed": v.get("is_signed").and_then(Value::as_bool).unwrap_or(false),
+        "lag_s": num("lag_s").unwrap_or(0.0),
+        "factor": num("factor"), "offset": num("offset"),
+        "r2": num("r2"), "spearman": num("spearman"),
+        "unit": v.get("unit").and_then(Value::as_str),
+        "name": v.get("name").and_then(Value::as_str).filter(|n| !n.trim().is_empty()),
+        "backend": v.get("backend").and_then(Value::as_str),
+    });
+    picks.push(pick.clone());
+    if picks.len() > 50 {
+        picks.remove(0);
+    }
+    drop(picks);
+    let mut ev = pick;
+    ev["type"] = json!("pick");
+    ev["state"] = json!("received");
+    state.emit(ev);
+    Ok(())
+}
+
+fn round3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
+fn get_user_picks(state: &Arc<AppState>, args: &Value) -> ToolResult {
+    let picks: Vec<Value> = if opt_bool(args, "clear") {
+        std::mem::take(&mut *state.picks())
+    } else {
+        state.picks().clone()
+    };
+    let active = state.engine().active_recordings();
+    let out: Vec<Value> = picks
+        .into_iter()
+        .map(|mut p| {
+            let rec = p["recording"].as_str().map(str::to_string);
+            let running = rec.as_ref().is_some_and(|r| active.contains(r));
+            let lag = p["lag_s"].clone();
+            let mut chain = vec![];
+            if let Some(r) = &rec {
+                if running {
+                    chain.push(json!({"tool": "stop_recording", "arguments": {"name": r}}));
+                }
+                chain.push(json!({"tool": "bitsearch_signal", "arguments": {"recording": r, "can_id": p["can_id"], "lag_s": lag}}));
+                let mut fit = json!({"recording": r, "can_id": p["can_id"], "start_bit": p["start_bit"], "length": p["length"],
+                    "byte_order": p["byte_order"], "is_signed": p["is_signed"], "lag_s": lag, "register": true});
+                if let Some(u) = p["unit"].as_str() {
+                    fit["unit"] = json!(u);
+                }
+                if let Some(n) = p["name"].as_str() {
+                    fit["name"] = json!(n);
+                }
+                chain.push(json!({"tool": "fit_signal", "arguments": fit,
+                    "note": "use bitsearch_signal's winner geometry if it differs; register=true needs a name"}));
+                chain.push(json!({"tool": "verify_signal", "arguments": {"recording": r, "signal": p["name"].as_str().unwrap_or("<name>")}}));
+            }
+            p["recording_running"] = json!(running);
+            p["confirm_chain"] = json!(chain);
+            p
+        })
+        .collect();
+    let hint = if out.is_empty() {
+        "No picks yet. Start a sweep (start_recording reference=sweep); the lab page ranks fields live and the user presses \"This one\" on the gauge that follows the real value."
+    } else {
+        "Confirm each pick with its confirm_chain before telling the user it is found. The scale/offset in a pick is provisional (fitted on the last ~30 s in the browser)."
+    };
+    Ok(ToolOutput::Json(json!({"picks": out, "hint": hint})))
 }
 
 // --- helpers ---
@@ -242,8 +351,8 @@ fn start_recording(state: &Arc<AppState>, args: &Value) -> ToolResult {
         .get("reference")
         .and_then(Value::as_str)
         .unwrap_or("none");
-    if !["sweep", "holds", "events", "none"].contains(&mode) {
-        return Err("reference must be sweep, holds, events or none".into());
+    if !["guided", "sweep", "holds", "events", "none"].contains(&mode) {
+        return Err("reference must be guided, sweep, holds, events or none".into());
     }
     if state.engine().recording(&name).is_some() {
         return Err(format!(
@@ -252,12 +361,14 @@ fn start_recording(state: &Arc<AppState>, args: &Value) -> ToolResult {
     }
     state.engine().start_recording(&name)?;
     let ui = json!({"type": "reference_ui", "state": "started", "recording": name, "mode": mode,
-        "prompt": args.get("prompt"), "unit": args.get("unit"), "min": args.get("min"), "max": args.get("max"), "states": args.get("states")});
+        "prompt": args.get("prompt"), "unit": args.get("unit"), "min": args.get("min"), "max": args.get("max"), "states": args.get("states"),
+        "visual": args.get("visual"), "pattern": args.get("pattern")});
     if mode != "none" {
         state.emit(ui);
     }
     let src = state.source().clone();
     let mut next = match mode {
+        "guided" => "The lab page animates the target (3 s countdown, then the pattern) with a timeline of the next moves: ask the user to follow it on the real control as closely as they can, the live ranking shows gauges meanwhile. The recording stops by itself 3 s after the pattern ends (list_recordings shows it finished); then get_user_picks / correlate_signal. Calibrate the scale with a holds recording.",
         "sweep" => "The lab page shows a slider: ask the user to start the physical change and track it with the slider continuously (vary it across the whole range, slow and fast). Then stop_recording.",
         "holds" => "The lab page shows hold buttons: ask the user to settle at each known value, wait ~1 s, and click its button. Then stop_recording and analyse with ref_window_s.",
         "events" => "The lab page shows an event button: ask the user to press it at the moment of each action (5+ times). Then stop_recording.",

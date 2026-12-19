@@ -339,7 +339,53 @@ pub fn bitsearch(
             }
         }
     }
-    let top: Vec<BitCandidate> = kept.into_iter().map(|(c, _)| c).take(opts.top).collect();
+    let mut top: Vec<BitCandidate> = kept.into_iter().map(|(c, _)| c).take(opts.top).collect();
+    // stage 4: byte-boundary completion of the winner, the likely DBC geometry.
+    // LSB side: changing bits below the LSB in its byte are taken when they improve the fit (more
+    // resolution of the same value; a counter or flag nibble below adds noise and stays out).
+    // MSB side: bits above the MSB that only ever repeat the sign bit (signed) or stay 0
+    // (unsigned) decode to the same values (e.g. steering +/-45 deg in an int16 uses 10 bits).
+    if let Some(w) = top.first_mut() {
+        let fit_at = |spec: &FieldSpec| -> Option<(f64, f64, f64)> {
+            let ex = spec.extractor(g.width)?;
+            let series = field_series(&g, &idx, &ex);
+            let r: Vec<f64> = grid.iter().map(|q| sampler.at(*q, w.lag_s)).collect();
+            Some(linear_fit(&series, &r))
+        };
+        let mut notes = vec![];
+        let from = w.spec;
+        if let (Some(lo), Some((_, _, base))) =
+            (widen_lsb(&w.spec, g.width, &changing), fit_at(&w.spec))
+        {
+            if let Some((sc, off, r2)) = fit_at(&lo) {
+                if r2 > base + 1e-9 {
+                    notes.push(format!("{} changing LSB(s) added", lo.length - w.spec.length));
+                    w.spec = lo;
+                    w.scale = round_sig(sc, 6);
+                    w.offset = round_sig(off, 6);
+                    w.r2 = round_to(r2, 4);
+                }
+            }
+        }
+        if let Some(wide) = widen_msb(&g, &w.spec) {
+            notes.push(format!(
+                "MSB side {}",
+                if w.is_signed { "only repeats the sign bit" } else { "always 0" }
+            ));
+            w.spec = wide;
+        }
+        if !notes.is_empty() {
+            why = Some(format!(
+                "{} completed to {} ({}; same fit)",
+                from.describe(),
+                w.spec.describe(),
+                notes.join(", ")
+            ));
+            w.start_bit = w.spec.start_bit;
+            w.length = w.spec.length;
+            w.byte_aligned = w.spec.is_byte_aligned();
+        }
+    }
     let winner = top.first().cloned();
     let decision = match (&winner, top.get(1)) {
         (None, _) => "no candidate field tracks the reference".into(),
@@ -392,6 +438,62 @@ pub fn bitsearch(
     })
 }
 
+/// The field extended at its LSB end down to the byte boundary, if those bits all change.
+fn widen_lsb(spec: &FieldSpec, width: usize, changing: &[bool]) -> Option<FieldSpec> {
+    let pos = spec.positions(width)?; // LSB first
+    let lsb = pos[0];
+    let extra = lsb % 8;
+    if extra == 0 || spec.length as u16 + extra > 64 {
+        return None;
+    }
+    if !(lsb - extra..lsb).all(|p| changing.get(p as usize).copied().unwrap_or(false)) {
+        return None;
+    }
+    Some(match spec.byte_order {
+        crate::dbc::ByteOrder::LittleEndian => FieldSpec {
+            start_bit: lsb - extra,
+            length: spec.length + extra as u8,
+            ..*spec
+        },
+        // Motorola: start_bit is the MSB, the field just grows towards bit 0 of the LSB's byte
+        crate::dbc::ByteOrder::BigEndian => FieldSpec {
+            length: spec.length + extra as u8,
+            ..*spec
+        },
+    })
+}
+
+/// The field extended at its MSB end to the byte boundary, if every frame's added bits equal the
+/// sign bit (signed) or 0 (unsigned), i.e. the wider field decodes to the same values.
+fn widen_msb(g: &Group, spec: &FieldSpec) -> Option<FieldSpec> {
+    let pos = spec.positions(g.width)?; // LSB first
+    let msb = *pos.last()?;
+    let extra = 7 - (msb % 8);
+    if extra == 0 || spec.length as u16 + extra > 64 {
+        return None;
+    }
+    let wide = match spec.byte_order {
+        crate::dbc::ByteOrder::LittleEndian => FieldSpec {
+            length: spec.length + extra as u8,
+            ..*spec
+        },
+        crate::dbc::ByteOrder::BigEndian => FieldSpec {
+            start_bit: msb | 7,
+            length: spec.length + extra as u8,
+            ..*spec
+        },
+    };
+    let wpos = wide.positions(g.width)?;
+    let added = &wpos[pos.len()..];
+    let bit = |row: &[u8], p: u16| (row[p as usize / 8] >> (p % 8)) & 1;
+    let ok = (0..g.len()).all(|i| {
+        let row = g.row(i);
+        let want = if spec.is_signed { bit(row, msb) } else { 0 };
+        added.iter().all(|p| bit(row, *p) == want)
+    });
+    ok.then_some(wide)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,15 +509,37 @@ mod tests {
         };
         let r = bitsearch(&t, key_of(0x1F5, false, 0), &opts).unwrap();
         let w = r.winner.clone().unwrap();
-        // speed: u16 LE at bit 16 whose two top bits never change in this data -> 16|14
+        // speed: u16 LE at bit 16 whose two top bits never change in this data: found as 16|14,
+        // then widened to the byte boundary because the added bits are always 0
         assert_eq!(
             (w.start_bit, w.length, w.byte_order),
-            (16, 14, "little_endian"),
+            (16, 16, "little_endian"),
             "{r:#?}"
         );
+        assert!(r.decision.contains("completed"), "{}", r.decision);
         assert!((w.scale - 0.01).abs() < 0.0005, "{r:#?}");
         assert!(w.r2 > 0.99);
         assert_eq!(nearest_nice_scale(0.0099).0, 0.01);
+    }
+
+    #[test]
+    fn widens_sign_extended_steering_to_int16() {
+        use crate::re::trace::{RefKind, RefSample};
+        // steering +/-45 deg, int16 LE 0.1 deg/bit in bytes 0..1: only 10 bits ever differ from the sign
+        let mut t = Trace::new("steer");
+        for i in 0..3000u64 {
+            let ts = i as f64 * 0.01;
+            let deg = 45.0 * (ts * 0.5).sin();
+            let raw = ((deg * 10.0).round() as i16).to_le_bytes();
+            t.push(i * 10_000, key_of(0x2E4, false, 0), &[raw[0], raw[1], 0, 0, 0, 0, 0, 0x5A]);
+            if i % 5 == 0 {
+                t.add_reference(RefSample { t_us: i * 10_000, kind: RefKind::Value, value: deg.round(), label: None });
+            }
+        }
+        let r = bitsearch(&t, key_of(0x2E4, false, 0), &BitsearchOptions::default()).unwrap();
+        let w = r.winner.unwrap();
+        assert_eq!((w.start_bit, w.length, w.is_signed), (0, 16, true), "{}", r.decision);
+        assert!((w.scale - 0.1).abs() < 0.002, "{}", r.decision);
     }
 
     #[test]

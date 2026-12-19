@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CAN Lab: live ranking GPU check</title>
+<link rel="icon" href="data:,">
+<style>body { font: 13px ui-monospace, monospace; margin: 16px; } .ok { color: #16a34a; } .bad { color: #dc2626; }</style>
+</head>
+<body>
+<h1>Live ranking: WebGPU shader vs CPU scorer</h1>
+<p>Serve <code>web/</code> over http (e.g. <code>python3 -m http.server 8000 -d web</code>) and open
+<code>/test/live-rank-gpu.html</code>. Checks the shader against the float64 CPU scorer on the synthetic bus,
+then times both on a busy synthetic bus.</p>
+<pre id="out">running…</pre>
+<script type="module">
+import { buildSnapshot, enumerateFields, recheck, scoreCpu } from '../live-rank-core.js';
+import { GpuScorer } from '../live-rank-gpu.js';
+import { synthetic } from './synthetic-bus.js';
+
+const out = document.getElementById('out');
+const lines = [];
+const say = (s) => { lines.push(s); out.textContent = lines.join('\n'); };
+const tag = (c) => `${c.id}:${c.start_bit}|${c.length}${c.byte_order[0]}${c.is_signed ? 's' : 'u'} r2=${c.r2.toFixed(4)} lag=${c.lag_s.toFixed(1)}`;
+
+function busy(buf, nIds = 100) {
+  // nIds extra IDs at 50 Hz: random-walk 16-bit values, noisy bytes, counters
+  let seed = 99;
+  const rnd = () => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) / 4294967296; };
+  const walks = Array.from({ length: nIds }, () => [rnd() * 30000, rnd() * 200]);
+  for (let i = 0; i < 1500; i++) {
+    const ts = i * 0.02;
+    for (let k = 0; k < nIds; k++) {
+      walks[k][0] = Math.max(0, Math.min(65535, walks[k][0] + (rnd() - 0.5) * 400));
+      walks[k][1] = Math.max(0, Math.min(255, walks[k][1] + (rnd() - 0.5) * 6));
+      const a = Math.round(walks[k][0]);
+      buf.pushFrame(ts + k * 1e-5, 0x400 + k, 0, Uint8Array.of(a & 0xff, a >> 8, Math.round(walks[k][1]), (rnd() * 256) | 0, i & 0xff, (rnd() * 16) | 0, 0x11, 0));
+    }
+  }
+  buf.prune();
+  return buf;
+}
+
+function check(name, snap, fields, F, g, c) {
+  let maxDiff = 0;
+  let lagMis = 0;
+  for (let f = 0; f < F; f++) {
+    maxDiff = Math.max(maxDiff, Math.abs(Math.abs(g[f * 2]) - Math.abs(c[f * 2])));
+    if (g[f * 2 + 1] !== c[f * 2 + 1] && Math.abs(c[f * 2]) > 0.5) lagMis++;
+  }
+  const gt = recheck(snap, fields, F, g).map(tag);
+  const ct = recheck(snap, fields, F, c).map(tag);
+  const same = gt.join() === ct.join();
+  say(`${name}: ${F} fields, ${snap.ids.length} IDs, ${snap.N} grid points x ${snap.L} lags`);
+  say(`  max |r| difference GPU vs CPU: ${maxDiff.toExponential(2)}, lag mismatches (|r| > 0.5): ${lagMis}`);
+  say(`  top after exact re-check, GPU: ${gt.slice(0, 3).join('  ')}`);
+  say(`  same top list as CPU: ${same}`);
+  return { maxDiff, same, gt };
+}
+
+const result = { ok: false };
+try {
+  const gpu = await GpuScorer.create();
+  say(`adapter: ${gpu.info}`);
+  const snap = buildSnapshot(synthetic());
+  const { fields, F } = enumerateFields(snap);
+  const g = await gpu.score(snap, fields, F);
+  const c = scoreCpu(snap, fields, F);
+  const a = check('synthetic bus', snap, fields, F, g, c);
+  const speedFirst = a.gt[0]?.startsWith('0x1F5:16|16lu');
+
+  const buf2 = busy(synthetic(), 100);
+  const snap2 = buildSnapshot(buf2);
+  const e2 = enumerateFields(snap2, { maxFields: 60000 });
+  await gpu.score(snap2, e2.fields, e2.F); // warm-up (pipeline, buffers)
+  let t = performance.now();
+  const reps = 5;
+  let g2;
+  for (let i = 0; i < reps; i++) g2 = await gpu.score(snap2, e2.fields, e2.F);
+  const gpuMs = (performance.now() - t) / reps;
+  t = performance.now();
+  const c2 = scoreCpu(snap2, e2.fields, e2.F);
+  const cpuMs = performance.now() - t;
+  const b = check('busy bus (+100 IDs)', snap2, e2.fields, e2.F, g2, c2);
+  say(`  GPU ${gpuMs.toFixed(1)} ms per pass (incl. upload + read-back), CPU ${cpuMs.toFixed(0)} ms`);
+  const busySpeedFirst = b.gt[0]?.startsWith('0x1F5:16|16lu');
+  Object.assign(result, {
+    ok: speedFirst && busySpeedFirst && a.same && b.same && a.maxDiff < 2e-3 && b.maxDiff < 2e-3,
+    speedFirst, adapter: gpu.info, fields: F, busyFields: e2.F, gpuMs, cpuMs, maxDiff: Math.max(a.maxDiff, b.maxDiff),
+  });
+  say(result.ok ? 'PASS' : 'FAIL');
+} catch (e) {
+  result.error = String(e?.message ?? e);
+  say(`FAIL: ${result.error}`);
+}
+out.className = result.ok ? 'ok' : 'bad';
+document.title = `RESULT ${JSON.stringify(result)}`;
+</script>
+</body>
+</html>

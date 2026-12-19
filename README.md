@@ -11,7 +11,8 @@ candleLight / gs_usb adapter ──USB bulk──▶ browser (WebUSB driver) ─
 | `crates/can_mcp_server` | MCP server (stdio and Streamable HTTP at `/mcp`), WebSocket frame bridge at `/ws`, `/api/status`, `/api/dbc` download, optional simulated vehicle. |
 | `web/bridge.js` | `CanLabBridge`: attaches to a started gsusb-web channel (as a driver detector) and streams its frames to the server; relays server events (capture prompts, reference UI); sends reference samples on the bus clock; executes OBD2/UDS transmit requests (normal mode only); reports controller state. |
 | `web/bus-tools.js` | `detectBitrate(channel)`: passive (listen-only) bit-rate probing. |
-| `web/lab.html` | Lab page: real adapter or the driver's simulator, listen-only by default, optional bit-rate auto-detect, bus state, capture prompts, reference input (sweep slider / hold tags / event button), `.dbc` download. |
+| `web/lab.html` | Lab page: real adapter or the driver's simulator, listen-only by default, optional bit-rate auto-detect, bus state, capture prompts, reference input (sweep slider / hold tags / event button), live ranking with gauges and "This one" during a sweep, `.dbc` download. |
+| `web/live-rank-*.js` | Live sweep ranking: `core` (rolling buffer, snapshot, field enumeration, CPU scorer, exact float64 re-check), `gpu` (WGSL shader, WebGPU), `worker` (runs either scorer every ~250 ms off the main thread). |
 | `web/car-sim.html` | Bench car simulator: drives a second real gs_usb adapter as a car (normal mode, traffic + OBD2/UDS ECU) so the lab page can be tested on a two-adapter bus. |
 | `web/sim-vehicle.js` | Simulated car (speed, rpm, brake, throttle, steering, blinkers) plus an OBD2/UDS engine ECU, injected into the driver's `SimUsbDevice`; only error frames at a wrong bit rate. |
 | `web/gsusb-web/` | **Not committed.** Copy or symlink the gsusb-web driver here (`sdk/web` from gs_usb_user: `gsusb.js`, `simulator.js`). It is GPL-2.0-only; this repo is MIT and only talks to it through its public API. |
@@ -62,6 +63,7 @@ Reference-based reverse engineering (continuous signals; methodology in the MCP 
 | `fit_signal(recording, can_id, start_bit, length, ..., register?)` | Theil-Sen scale/offset, bias-gated OEM rounding, rest = 0 anchor, optional registration |
 | `verify_signal(recording, signal)` | PASS / UNCONFIRMED (steady vs moving, wraps, slope/bias; holds; events) |
 | `check_dbc(recording, dbc_text? \| candidate?, expect?)` | Does a ready-made DBC fit this bus (IDs, lengths, counters) and which signals are confirmed |
+| `get_user_picks(clear?)` | Fields the user marked with "This one" in the live ranking, each with a ready-made `confirm_chain` (stop_recording → bitsearch → fit/register → verify) |
 | `lookup_vehicle_dbc(query, year?, download?)` | CSS Electronics vehicle DBC database (800+ cars; needs internet; files keep their own licenses) |
 
 IDs accept a channel suffix (`0x1A0@1`); the same ID on two channels is two different messages.
@@ -94,7 +96,41 @@ await bridge.connect();
 
 The bridge uses the adapter's hardware timestamps when the channel has them, otherwise the browser clock at reception. CAN-FD frames with more than 8 data bytes are counted (`fd_frames_skipped`) but not analysed.
 
+## Live ranking (sweep)
+
+While a `start_recording(reference="sweep")` runs, the lab page keeps the last 30 s of frames and slider values and,
+every ~250 ms, scores **every field of every ID** against the slider: start bit × length 4..24 × Intel/Motorola ×
+signed/unsigned, best |Pearson r| over 31 lags in ±3 s, on a 20 Hz grid. Fields whose first or last bit never
+changed are skipped (they score like a shorter field), which keeps the search exhaustive over distinct series.
+
+- **GPU:** one WebGPU compute thread per field walks the grid once (shifts and masks out of packed `u32` payload words)
+  and keeps the cross sums for all lags. float32, values normalised by 2^length and shifted by their first sample.
+- **Fallback:** the same scoring in JavaScript (float64) where WebGPU is missing, with a smaller field budget
+  (20k vs 400k; when capped, every ID keeps a fair share, byte-aligned fields first).
+- **Exact re-check:** the best 50 fields are recomputed in float64 (lag, R², Spearman, least-squares scale/offset),
+  widened to byte boundaries where that changes nothing, and overlapping fields of one ID collapse to the best.
+- **Gauges:** the top 4 decode the latest frame of their ID at display rate with the provisional scale, next to the
+  slider value. **This one** sends the field (`{"type":"pick",...}` on `/ws`) to the server, where the assistant
+  reads it with `get_user_picks` and confirms it with bitsearch/fit/verify on the recording.
+- **Simulator:** tick "slider drives throttle" to try it without a car (the throttle, then rpm and speed follow).
+
+**Guided reference** (`start_recording(reference="guided", visual="steering"|"pedal"|"bar", min, max, pattern?)`): instead of
+a slider, the page animates the target (a steering wheel or a bar) through a pattern of ramps and holds, with the next move
+and a scrolling timeline; the user follows it on the real control and the plan itself is the reference (the lag search
+absorbs the reaction time). The recording stops by itself 3 s after the pattern ends. Find with a guided run, calibrate
+the scale with a `holds` recording (exact known values).
+
+Field completion: the live re-check and `bitsearch_signal` both complete the winner to whole bytes where the data allows
+it (MSB-side bits that only repeat the sign bit or stay 0, LSB-side bits that improve the fit), so e.g. a ±45° steering
+angle in an int16 is reported as 0|16 signed, not the 10 bits the data happened to use. Rolling counters are never part
+of a live candidate.
+
+Check WebGPU support in the browser at `edge://gpu` / `chrome://gpu` ("WebGPU: Hardware accelerated"). The page
+shows which scorer runs; `web/test/live-rank-gpu.html` compares the shader with the CPU scorer and times both.
+
 ## Bridge protocol (`/ws`)
+
+Text messages from the page besides the hello: `reference` (slider/tag/event samples), `bus_state`, `transmit_result`, `pick` (live ranking "This one").
 
 1. Text hello (optional, first): `{"type":"hello","hw_timestamp":true,"timestamp_source":"adapter","bitrate":500000,"mode":"listen_only","device":"CANable 2.0"}` → `{"type":"ready"}`.
 2. Binary messages: one or more concatenated `gs_host_frame`s: classic 20 bytes / CAN-FD 76 bytes, plus 4 with `hw_timestamp` (without it the server timestamps on arrival).
@@ -119,6 +155,13 @@ cargo run -p can_mcp_server -- --simulate & python3 scripts/e2e_sim.py
 cargo run -p can_mcp_server & python3 scripts/ws_bridge_test.py   # needs `pip install websockets`
 cargo run -p can_mcp_server & (cd web && npm test)                 # real driver + its simulator, Node 22+
 cargo run -p can_mcp_server -- --simulate & python3 scripts/e2e_re.py [--online]   # reference-based pipeline (--online: vehicle DBC lookup)
+(cd web && node --test test/live-rank.test.mjs)                       # live ranking, CPU scorer
+# shader vs CPU scorer + timing: serve web/ and open /test/live-rank-gpu.html
+cargo run --release -p can_mcp_server -- --listen 127.0.0.1:8766 & python3 -m http.server 8000 --bind 127.0.0.1 -d web &
+node scripts/live_rank_e2e.mjs --server http://127.0.0.1:8766 [--scorer cpu]   # headless Chromium: sweep, gauges, "This one", confirm chain
 ```
+
+The integration tests and `live_rank_e2e.mjs` start recordings and inject simulator traffic: run them against a fresh
+server of their own, not the bench server with a real adapter (`live_rank_e2e.mjs` refuses a server that is in use).
 
 License: MIT

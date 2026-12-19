@@ -20,6 +20,29 @@
   #refPanel input[type=range] { width: 100%; }
   #refValue { font: 600 28px ui-monospace, monospace; }
   #refStates button { font-size: 16px; margin: 4px; min-width: 4em; }
+  .guided { display: flex; flex-direction: column; gap: 8px; }
+  .guided-fig { display: flex; align-items: center; gap: 20px; }
+  .guided-value { font: 700 44px ui-monospace, monospace; }
+  .guided-next { font: 600 18px system-ui, sans-serif; color: #b45309; min-height: 1.4em; }
+  .guided-timeline { width: 100%; height: 100px; border: 1px solid #8884; border-radius: 6px; color: CanvasText; }
+  #livePanel { border: 2px solid #7c3aed; border-radius: 6px; padding: 10px; margin-bottom: 12px; }
+  #liveHead { display: flex; flex-wrap: wrap; gap: 10px; align-items: baseline; }
+  #liveBackend { font: 12px ui-monospace, monospace; padding: 1px 6px; border-radius: 4px; background: #7c3aed22; }
+  #liveStatus { font: 12px ui-monospace, monospace; opacity: .8; }
+  #gauges { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 8px; margin: 10px 0; }
+  .gauge { border: 1px solid #8886; border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+  .gauge.lead { border-color: #7c3aed; }
+  .gauge .tag { font: 600 12px ui-monospace, monospace; }
+  .gauge .sub { font: 11px ui-monospace, monospace; opacity: .75; }
+  .gauge .val { font: 600 24px ui-monospace, monospace; }
+  .gauge .track { position: relative; height: 14px; border-radius: 7px; background: #8882; overflow: hidden; }
+  .gauge .fill { position: absolute; inset: 0 auto 0 0; background: #7c3aed99; }
+  .gauge .ref { position: absolute; top: -2px; bottom: -2px; width: 3px; margin-left: -1px; background: #f59e0b; }
+  .gauge .err { font: 11px ui-monospace, monospace; }
+  .gauge button { margin-top: 2px; }
+  #liveTable { width: 100%; border-collapse: collapse; font: 12px ui-monospace, monospace; }
+  #liveTable th, #liveTable td { text-align: right; padding: 2px 6px; border-bottom: 1px solid #8883; }
+  #liveTable th:first-child, #liveTable td:first-child { text-align: left; }
 </style>
 </head>
 <body>
@@ -34,6 +57,7 @@
     <input id="refSlider" type="range" step="any" aria-label="reference value">
     <small>Track the real value continuously with the slider (keyboard arrows work too).</small>
   </div>
+  <div id="refGuided" hidden></div>
   <div id="refHolds" hidden>
     <div id="refStates"></div>
     <label>value <input id="refHoldValue" type="number" step="any"></label>
@@ -45,6 +69,22 @@
     <small>Press at the moment of each action.</small>
   </div>
   <div id="refCount"></div>
+</section>
+
+<section id="livePanel" hidden aria-label="Live ranking">
+  <div id="liveHead">
+    <strong>Live ranking</strong>
+    <span id="liveBackend">…</span>
+    <label title="Scorer: WebGPU when available, otherwise JavaScript">scorer <select id="liveUse">
+      <option value="auto">auto</option><option value="cpu">JavaScript only</option></select></label>
+    <label>signal name <input id="liveName" placeholder="e.g. VehicleSpeed" size="16"></label>
+    <span id="liveStatus"></span>
+  </div>
+  <small>Every field of every ID is scored against the slider over the last 30 s (±3 s lag). Each gauge decodes
+    its field live with a provisional scale; the orange mark is your slider or the guided target. Press <b>This one</b> on the gauge that follows the real value.</small>
+  <div id="gaugeHint" role="status"></div>
+  <div id="gauges"></div>
+  <table id="liveTable"><thead><tr><th>ID</th><th>bits</th><th>order</th><th>R²</th><th>Spearman</th><th>lag s</th><th>factor</th><th>offset</th></tr></thead><tbody></tbody></table>
 </section>
 
 <fieldset>
@@ -77,6 +117,7 @@
   <label>steering <input id="simSteering" type="range" min="-450" max="450" value="0"></label>
   <label><input id="simLeft" type="checkbox"> left blinker</label>
   <label><input id="simRight" type="checkbox"> right blinker</label>
+  <label title="For trying the live ranking without a car: the reference (slider, or the guided target 0.6 s late) drives the simulated car"><input id="simFollow" type="checkbox"> reference drives the car</label>
 </fieldset>
 
 <div id="log" role="log" aria-live="polite"></div>
@@ -88,14 +129,198 @@ import { SimUsbDevice } from './gsusb-web/simulator.js';
 import { CanLabBridge } from './bridge.js';
 import { detectBitrate } from './bus-tools.js';
 import { simVehicle, startSimVehicle } from './sim-vehicle.js';
+import { decodeCandidate } from './live-rank-core.js';
+import { GuidedReference } from './guided-ref.js';
 
 const $ = (id) => document.getElementById(id);
 const log = (msg) => { $('log').textContent += `${new Date().toISOString().slice(11, 23)}  ${msg}\n`; $('log').scrollTop = 1e9; };
 let dev, bridge, stopSim, countdown, sweepTimer, refSent = 0;
 
+// --- live ranking (live-rank-worker.js: WebGPU or JS scorer off the main thread) ---
+const live = {
+  worker: new Worker(new URL('./live-rank-worker.js', import.meta.url), { type: 'module' }),
+  latest: new Map(), // `${canId}:${channel}` -> latest payload, for the gauges
+  batch: null, ranked: [], sweep: null, running: false, backend: '', picked: new Set(),
+  cards: new Map(),
+  refNow: NaN, // the reference value now (slider or guided target), for the gauges' orange mark
+  guided: null,
+  hover: false, // pointer over the gauges: keep their order so a click lands on the card the user aimed at
+  gaugeR2: 0.3, // weaker fields stay in the table but get no gauge
+};
+const fieldKey = (c) => `${c.key}/${c.start_bit}/${c.length}/${c.byte_order}/${c.is_signed}`;
+function newBatch() {
+  return { n: 0, t: new Float64Array(512), id: new Uint32Array(512), ch: new Uint8Array(512), len: new Uint8Array(512), data: new Uint8Array(512 * 64) };
+}
+live.batch = newBatch();
+$('gauges').addEventListener('pointerenter', () => { live.hover = true; });
+$('gauges').addEventListener('pointerleave', () => { live.hover = false; renderRanking(); });
+const liveDetector = {
+  matches: (f) => !f.isError && !f.isRtr,
+  onDetect: (f, ch) => {
+    const b = live.batch;
+    const chIdx = ch?.index ?? 0;
+    const n = Math.min(f.data.length, 64);
+    b.t[b.n] = performance.now() / 1000;
+    b.id[b.n] = f.canId >>> 0;
+    b.ch[b.n] = chIdx;
+    b.len[b.n] = n;
+    b.data.set(f.data.subarray(0, n), b.n * 64);
+    live.latest.set(`${f.canId >>> 0}:${chIdx}`, f.data.slice(0, n));
+    if (++b.n === 512) flushLive();
+  },
+};
+function flushLive() {
+  const b = live.batch;
+  if (!b.n) return;
+  const m = { type: 'frames', t: b.t.slice(0, b.n), id: b.id.slice(0, b.n), ch: b.ch.slice(0, b.n), len: b.len.slice(0, b.n), data: b.data.slice(0, b.n * 64) };
+  live.worker.postMessage(m, [m.t.buffer, m.id.buffer, m.ch.buffer, m.len.buffer, m.data.buffer]);
+  b.n = 0;
+}
+setInterval(flushLive, 100);
+
+live.worker.onmessage = ({ data: m }) => {
+  if (m.type === 'backend') {
+    live.backend = m.backend === 'gpu' ? `WebGPU · ${m.info}` : `JavaScript${m.error ? ` (no WebGPU: ${m.error})` : ''}`;
+    $('liveBackend').textContent = live.backend;
+    $('liveBackend').title = m.error ?? '';
+  } else if (m.type === 'rank' && live.running) {
+    if (m.error) {
+      $('liveStatus').textContent = m.error;
+      return;
+    }
+    live.ranked = m.ranked;
+    $('liveStatus').textContent = `${m.fields.toLocaleString()} fields in ${m.ids} IDs × ${m.grid} points, scored in ${m.scoreMs.toFixed(0)} ms (${m.backend})${m.capped ? ' · capped' : ''}`;
+    renderRanking();
+  }
+};
+$('liveUse').onchange = (e) => live.worker.postMessage({ type: 'backend', use: e.target.value });
+
+function bitsLabel(c) {
+  const msb = c.positions[0];
+  const lsb = c.positions[c.positions.length - 1];
+  return `${c.start_bit}|${c.length} (${c.byte_order === 'big_endian' ? `${msb}…${lsb}` : `${lsb}…${msb}`})`;
+}
+const fmt = (v) => (!Number.isFinite(v) ? '—' : Math.abs(v) >= 1000 ? v.toFixed(0) : Math.abs(v) >= 10 ? v.toFixed(1) : v.toFixed(2));
+
+function renderRanking() {
+  const byKey = new Map(live.ranked.map((c) => [fieldKey(c), c]));
+  if (live.hover) {
+    // frozen order: refresh the numbers of the cards on screen, add or move nothing
+    for (const [k, card] of live.cards) {
+      if (byKey.has(k)) card.c = byKey.get(k); // a card that left the ranking keeps its last numbers
+      fillCard(card, card.el.classList.contains('lead'));
+    }
+    renderTable();
+    return;
+  }
+  const top = live.ranked.filter((c) => c.r2 >= live.gaugeR2).slice(0, 4);
+  $('gaugeHint').textContent = top.length ? '' : `No field follows the slider yet${live.ranked.length ? ` (best R² ${live.ranked[0].r2.toFixed(2)})` : ''}: keep the slider on the real value, moving across the range.`;
+  const keep = new Set(top.map(fieldKey));
+  for (const [k, card] of live.cards) if (!keep.has(k)) { card.el.remove(); live.cards.delete(k); }
+  top.forEach((c, i) => {
+    const k = fieldKey(c);
+    let card = live.cards.get(k);
+    if (!card) {
+      const el = document.createElement('div');
+      el.className = 'gauge';
+      el.innerHTML = '<div class="tag"></div><div class="sub"></div><div class="val"></div><div class="track"><div class="fill"></div><div class="ref"></div></div><div class="err"></div><button>This one</button>';
+      card = { el };
+      el.querySelector('button').onclick = () => pick(card.c);
+      live.cards.set(k, card);
+    }
+    card.c = c;
+    fillCard(card, i === 0);
+    $('gauges').append(card.el); // keeps rank order
+  });
+  renderTable();
+}
+
+function fillCard(card, lead) {
+  const c = card.c;
+  const k = fieldKey(c);
+  card.el.classList.toggle('lead', lead);
+  card.el.querySelector('.tag').textContent = `${c.id} · ${c.byte_order === 'big_endian' ? 'Motorola' : 'Intel'} ${c.is_signed ? 's' : 'u'}${c.length} @ bit ${c.start_bit}`;
+  card.el.querySelector('.sub').textContent = `R² ${c.r2.toFixed(3)} · lag ${c.lag_s >= 0 ? '+' : ''}${c.lag_s.toFixed(1)} s · ×${c.factor.toPrecision(3)} ${c.offset >= 0 ? '+' : '−'} ${Math.abs(c.offset).toPrecision(3)}`;
+  const btn = card.el.querySelector('button');
+  btn.disabled = !bridge || live.picked.has(k);
+  btn.textContent = live.picked.has(k) ? 'Sent to the assistant' : 'This one';
+}
+
+function renderTable() {
+  $('liveTable').tBodies[0].replaceChildren(...live.ranked.map((c) => {
+    const tr = document.createElement('tr');
+    for (const v of [c.id, bitsLabel(c), `${c.byte_order === 'big_endian' ? 'BE' : 'LE'} ${c.is_signed ? 's' : 'u'}`, c.r2.toFixed(3), c.spearman.toFixed(3),
+      c.lag_s.toFixed(1), c.factor.toPrecision(4), c.offset.toPrecision(4)]) {
+      const td = document.createElement('td');
+      td.textContent = v;
+      tr.append(td);
+    }
+    return tr;
+  }));
+}
+
+// gauges follow the bus at display rate, with the scale fitted on the last ranking
+function animateGauges() {
+  live.guided?.render();
+  const sw = live.sweep;
+  if (sw && live.cards.size) {
+    const lo = Number(sw.min ?? 0);
+    const hi = Number(sw.max ?? 100);
+    const span = hi - lo || 1;
+    const refV = live.refNow;
+    for (const { el, c } of live.cards.values()) {
+      const payload = live.latest.get(c.key);
+      const v = payload ? decodeCandidate(c, payload) : NaN;
+      el.querySelector('.val').textContent = `${fmt(v)} ${sw.unit ?? ''}`;
+      el.querySelector('.fill').style.width = `${Math.max(0, Math.min(1, (v - lo) / span)) * 100}%`;
+      el.querySelector('.ref').style.left = `${Math.max(0, Math.min(1, (refV - lo) / span)) * 100}%`;
+      el.querySelector('.err').textContent = `${live.guided ? 'target' : 'slider'} ${fmt(refV)} · Δ ${fmt(v - refV)}`;
+    }
+  }
+  requestAnimationFrame(animateGauges);
+}
+requestAnimationFrame(animateGauges);
+
+function pick(c) {
+  if (!c || !bridge) return;
+  const name = $('liveName').value.trim();
+  const ok = bridge.sendPick({
+    recording: live.sweep?.recording, can_id: c.id, start_bit: c.start_bit, length: c.length, byte_order: c.byte_order,
+    is_signed: c.is_signed, lag_s: Number(c.lag_s.toFixed(2)), factor: c.factor, offset: c.offset, r2: c.r2, spearman: c.spearman,
+    unit: live.sweep?.unit ?? undefined, name: name || undefined, backend: live.backend,
+  });
+  if (!ok) return log('pick not sent: the bridge is disconnected');
+  live.picked.add(fieldKey(c));
+  for (const card of live.cards.values()) if (card.c && fieldKey(card.c) === fieldKey(c)) fillCard(card, card.el.classList.contains('lead'));
+  log(`sent ${c.id} ${c.start_bit}|${c.length} ${c.byte_order} ${c.is_signed ? 'signed' : 'unsigned'} to the assistant`);
+}
+
+function startLive(ev) {
+  live.sweep = ev;
+  live.running = true;
+  live.picked.clear();
+  live.ranked = [];
+  for (const card of live.cards.values()) card.el.remove();
+  live.cards.clear();
+  live.hover = false;
+  $('gaugeHint').textContent = '';
+  $('liveTable').tBodies[0].replaceChildren();
+  $('liveStatus').textContent = 'collecting: move the slider';
+  $('livePanel').hidden = false;
+  live.worker.postMessage({ type: 'start' });
+}
+function stopLive() {
+  if (!live.running) return;
+  live.running = false;
+  live.worker.postMessage({ type: 'stop' });
+  $('liveStatus').textContent += ' · sweep ended (picks still go to the assistant)';
+}
+
 function showReferencePanel(ev) {
   clearInterval(sweepTimer);
+  stopLive();
   if (ev.state !== 'started') {
+    live.guided = null;
     $('refPanel').hidden = true;
     log(`recording ${ev.recording} stopped`);
     return;
@@ -104,10 +329,40 @@ function showReferencePanel(ev) {
   $('refPanel').hidden = false;
   $('refTitle').textContent = `Recording "${ev.recording}" (${ev.mode}${ev.unit ? `, ${ev.unit}` : ''}):`;
   $('refPrompt').textContent = ev.prompt ?? '';
-  for (const id of ['refSweep', 'refHolds', 'refEvents']) $(id).hidden = true;
+  for (const id of ['refSweep', 'refGuided', 'refHolds', 'refEvents']) $(id).hidden = true;
+  live.guided = null;
   const count = () => { $('refCount').textContent = `${refSent} reference samples sent`; };
   const send = (kind, value) => { if (bridge?.sendReference(kind, value)) refSent++; count(); };
-  if (ev.mode === 'sweep') {
+  if (ev.mode === 'guided') {
+    $('refGuided').hidden = false;
+    const g = new GuidedReference($('refGuided'), { min: ev.min ?? 0, max: ev.max ?? 100, unit: ev.unit, visual: ev.visual, pattern: ev.pattern });
+    live.guided = g;
+    g.start();
+    const delayed = []; // the lab simulator follows like a person: 0.6 s late
+    let doneSent = false;
+    sweepTimer = setInterval(() => {
+      const now = performance.now();
+      const v = g.value(now);
+      if (v === null) return;
+      if (g.done && !doneSent && g.elapsed(now) >= g.endT + 3) {
+        // the pattern is over and the slowest follower (3 s, the lag searched) has caught up
+        doneSent = bridge?.sendGuidedDone(ev.recording) ?? false;
+        if (doneSent) log(`pattern done: recording ${ev.recording} handed to the assistant`);
+      }
+      live.refNow = v;
+      send('value', v);
+      live.worker.postMessage({ type: 'ref', t: now / 1000, v });
+      if ($('simFollow').checked && stopSim) {
+        delayed.push([now, v]);
+        while (delayed.length > 1 && delayed[1][0] <= now - 600) delayed.shift();
+        const lagged = delayed[0][1];
+        if (ev.visual === 'steering') simVehicle.steering = lagged;
+        else simVehicle.throttle = Math.max(0, Math.min(100, ((lagged - g.min) / ((g.max - g.min) || 1)) * 100));
+      }
+    }, 50);
+    log(`guided pattern: ${g.pattern.map((p) => p.value).join(' → ')} (${g.durationS.toFixed(0)} s)`);
+    startLive(ev);
+  } else if (ev.mode === 'sweep') {
     $('refSweep').hidden = false;
     const s = $('refSlider');
     s.min = ev.min ?? 0;
@@ -116,7 +371,14 @@ function showReferencePanel(ev) {
     const show = () => { $('refValue').textContent = `${Number(s.value).toFixed(1)} ${ev.unit ?? ''}`; };
     s.oninput = show;
     show();
-    sweepTimer = setInterval(() => send('value', Number(s.value)), 50);
+    sweepTimer = setInterval(() => {
+      const v = Number(s.value);
+      live.refNow = v;
+      send('value', v);
+      live.worker.postMessage({ type: 'ref', t: performance.now() / 1000, v });
+      if ($('simFollow').checked && stopSim) simVehicle.throttle = Math.max(0, Math.min(100, ((v - s.min) / ((s.max - s.min) || 1)) * 100));
+    }, 50);
+    startLive(ev);
   } else if (ev.mode === 'holds') {
     $('refHolds').hidden = false;
     $('refStates').replaceChildren(...(ev.states ?? []).map((v) => {
@@ -160,6 +422,8 @@ function onEvent(ev) {
   else if (ev.type === 'reference_ui') showReferencePanel(ev);
   else if (ev.type === 'transmit') log(`transmit request: ${ev.frames.map((f) => `${f.id}#${f.data}`).join(' ')}`);
   else if (ev.type === 'dbc') log(`DBC ${ev.state}${ev.signal ? `: ${ev.signal} on ${ev.can_id}` : ''}`);
+  else if (ev.type === 'pick') log(`pick #${ev.seq} received by the server: ${ev.can_id} ${ev.start_bit}|${ev.length} ${ev.byte_order}${ev.name ? ` (${ev.name})` : ''}; the assistant confirms it with bitsearch/fit/verify`);
+  else if (ev.type === 'recording') log(`recording ${ev.recording} ${ev.state}${ev.reason ? ` (${ev.reason})` : ''}`);
   else if (ev.type === 'error') log(`bridge error: ${ev.message}`);
 }
 
@@ -195,6 +459,8 @@ async function bringUp(openPromise, sim) {
     });
     bridge.attach(ch, { device: dev.usb.productName });
     bridge.connect();
+    live.worker.postMessage({ type: 'clear' });
+    ch.addDetector(liveDetector);
     if (sim) {
       $('simControls').hidden = false;
     }
@@ -215,7 +481,10 @@ $('simulate').onclick = () => {
   bringUp(GsUsbDevice.open(sim), sim);
 };
 $('close').onclick = async () => {
+  dev?.channels[0]?.removeDetector(liveDetector);
+  stopLive();
   stopSim?.();
+  stopSim = null;
   clearInterval(sweepTimer);
   bridge?.close();
   await dev?.close();

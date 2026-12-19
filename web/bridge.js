@@ -121,6 +121,22 @@ export class CanLabBridge {
     return true;
   }
 
+  /** Sends a field the user picked in the live ranking ("This one") to the server, which queues it
+   * for the assistant (MCP get_user_picks). `pick`: {recording, can_id, start_bit, length,
+   * byte_order, is_signed, lag_s, factor, offset, r2, spearman, unit?, name?, backend?}. */
+  sendPick(pick) {
+    if (this.ws?.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(JSON.stringify({ ...pick, type: 'pick' }));
+    return true;
+  }
+
+  /** Tells the server a guided reference pattern finished: it stops that recording. */
+  sendGuidedDone(recording) {
+    if (this.ws?.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(JSON.stringify({ type: 'guided_done', recording }));
+    return true;
+  }
+
   detach() {
     clearInterval(this.stateTimer);
     this.stateTimer = null;

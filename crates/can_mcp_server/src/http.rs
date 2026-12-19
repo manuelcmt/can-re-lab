@@ -157,6 +157,7 @@ async fn list_recordings(State(state): State<Arc<AppState>>) -> Json<Value> {
 
 async fn reset(State(state): State<Arc<AppState>>) -> StatusCode {
     state.engine().reset();
+    state.picks().clear();
     StatusCode::NO_CONTENT
 }
 
@@ -172,6 +173,10 @@ async fn ws_upgrade(State(state): State<Arc<AppState>>, ws: WebSocketUpgrade) ->
 ///   the larger sizes when hw_timestamp is set)
 /// - text `{"type":"reference","kind":"value|anchor|event","value":..,"t_bus_us":..}` (reference input)
 /// - text `{"type":"bus_state","state":"ERROR_ACTIVE","rxerr":0,"txerr":0}`
+/// - text `{"type":"guided_done","recording":..}` (guided pattern finished: the server stops it)
+/// - text `{"type":"pick","recording":..,"can_id":"0x1F5","start_bit":16,"length":16,"byte_order":..,
+///   "is_signed":..,"lag_s":..,"factor":..,"offset":..,"r2":..}` (the user's "This one" in the live
+///   ranking; queued for the assistant's get_user_picks)
 /// - server → client text events: `{"type":"capture",...}`, `{"type":"dbc",...}`,
 ///   `{"type":"reference_ui",...}`, `{"type":"transmit","frames":[...]}` (bridge in normal mode only)
 async fn bridge(state: Arc<AppState>, mut socket: WebSocket) {
@@ -203,6 +208,23 @@ async fn bridge(state: Arc<AppState>, mut socket: WebSocket) {
                             }
                             Some("bus_state") => {
                                 state.source().bus_state = Some(v.clone());
+                                continue;
+                            }
+                            Some("guided_done") => {
+                                // the lab page's guided pattern ended: stop its recording so the
+                                // frozen last target never pairs with later movement
+                                if let Some(name) = v.get("recording").and_then(Value::as_str) {
+                                    if state.engine().active_recordings().iter().any(|n| n == name) {
+                                        let _ = crate::re_tools::call(&state, "stop_recording", &json!({"name": name})).await;
+                                        state.emit(json!({"type": "recording", "state": "stopped", "recording": name, "reason": "guided pattern done"}));
+                                    }
+                                }
+                                continue;
+                            }
+                            Some("pick") => {
+                                if let Err(e) = crate::re_tools::add_pick(&state, &v) {
+                                    let _ = socket.send(Message::Text(json!({"type": "error", "message": e}).to_string().into())).await;
+                                }
                                 continue;
                             }
                             Some("transmit_result") => {

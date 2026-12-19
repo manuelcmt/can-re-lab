@@ -39,6 +39,8 @@ pub struct AppState {
     /// DBC files downloaded from the vehicle database, by name, not yet merged into the schema.
     pub candidates: Mutex<BTreeMap<String, DbcDatabase>>,
     pub vehicle_index: Mutex<Option<serde_json::Value>>,
+    /// Fields the user marked in the lab page's live ranking ("This one"), oldest first.
+    pub picks: Mutex<Vec<serde_json::Value>>,
 }
 
 impl AppState {
@@ -55,6 +57,7 @@ impl AppState {
             diag_lock: tokio::sync::Mutex::new(()),
             candidates: Mutex::new(BTreeMap::new()),
             vehicle_index: Mutex::new(None),
+            picks: Mutex::new(Vec::new()),
         }
     }
 
@@ -64,6 +67,10 @@ impl AppState {
 
     pub fn source(&self) -> MutexGuard<'_, SourceInfo> {
         self.source.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn picks(&self) -> MutexGuard<'_, Vec<serde_json::Value>> {
+        self.picks.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub fn host_ts_us(&self) -> u64 {
