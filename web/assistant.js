@@ -5,10 +5,23 @@
 // Qwen's <tool_call> convention. Tool results are condensed to short text for a small context.
 
 export const MODELS = [
-  { id: 'Qwen3-4B-q4f16_1-MLC', label: 'Qwen3 4B · 3.4 GB GPU memory (recommended)' },
-  { id: 'Qwen3-8B-q4f16_1-MLC', label: 'Qwen3 8B · 5.7 GB (best explanations, slower)' },
-  { id: 'Qwen3-1.7B-q4f16_1-MLC', label: 'Qwen3 1.7B · 2 GB (light)' },
+  { id: 'Qwen3-4B-q4f16_1-MLC', label: 'Qwen3 4B · 3.5–4.5 GB GPU memory (recommended)' },
+  { id: 'Qwen3-8B-q4f16_1-MLC', label: 'Qwen3 8B · 6–7 GB (best explanations, slower)' },
+  { id: 'Qwen3-1.7B-q4f16_1-MLC', label: 'Qwen3 1.7B · 2–2.5 GB (light)' },
 ];
+
+/** The build of a model this GPU can run: 16-bit float shaders when the GPU offers them,
+ * otherwise the 32-bit build of the same model (WebLLM ships both). */
+export async function pickBuild(modelId) {
+  const a = await navigator.gpu?.requestAdapter({ powerPreference: 'high-performance' });
+  if (!a) throw new Error('no WebGPU adapter: enable WebGPU (Chrome / Edge) or check the GPU driver');
+  const info = a.info ?? {};
+  if (info.isFallbackAdapter || info.architecture === 'swiftshader') {
+    throw new Error('WebGPU is running on the CPU emulator (SwiftShader), not on the GPU: start the browser with GPU acceleration (on Linux: --enable-features=Vulkan --use-angle=vulkan)');
+  }
+  const f16 = a.features.has('shader-f16');
+  return { id: f16 ? modelId : modelId.replace('q4f16_1', 'q4f32_1'), gpu: `${info.vendor ?? 'GPU'} ${info.architecture ?? ''}`.trim(), f16 };
+}
 
 const MAX_ROUNDS = 6;
 const MAX_TOOL_TEXT = 2400;
@@ -30,14 +43,16 @@ export class Assistant {
 
   async load(modelId) {
     if (!navigator.gpu) throw new Error('this browser has no WebGPU: use a recent Chrome or Edge');
-    this.onStatus?.(`loading ${modelId}…`);
+    const build = await pickBuild(modelId);
+    modelId = build.id;
+    this.onStatus?.(`loading ${modelId} on ${build.gpu}${build.f16 ? '' : ' (no 16-bit shaders: the 32-bit build)'}…`);
     const webllm = await import('./vendor/web-llm.js');
     const worker = new Worker(new URL('./llm-worker.js', import.meta.url), { type: 'module' });
     this.llm = await webllm.CreateWebWorkerMLCEngine(worker, modelId, {
       initProgressCallback: (p) => this.onStatus?.(p.text),
     }, { context_window_size: 8192 });
     this.model = modelId;
-    this.onStatus?.(`ready: ${modelId} on your GPU`);
+    this.onStatus?.(`ready: ${modelId} on ${build.gpu}`);
   }
 
   async unload() {

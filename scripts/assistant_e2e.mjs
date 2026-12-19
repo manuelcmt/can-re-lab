@@ -19,7 +19,7 @@ mkdirSync(cache, { recursive: true });
 
 const port = 9300 + Math.floor(Math.random() * 500);
 const proc = spawn(arg('--browser', 'microsoft-edge'), ['--headless=new', `--user-data-dir=${cache}`, `--remote-debugging-port=${port}`,
-  '--enable-unsafe-webgpu', '--enable-features=Vulkan', '--no-first-run', '--window-size=1500,1100', 'about:blank'], { stdio: 'ignore' });
+  '--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan', '--no-first-run', '--window-size=1500,1100', 'about:blank'], { stdio: 'ignore' });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const cleanup = () => proc.kill();
 const fail = (m) => { console.log(`FAIL: ${m}`); cleanup(); process.exit(1); };
@@ -36,6 +36,7 @@ const errors = [];
 ws.onmessage = (m) => {
   const d = JSON.parse(m.data);
   pending.get(d.id)?.(d);
+  if (d.method === 'Runtime.consoleAPICalled' && ['error', 'warning'].includes(d.params.type)) console.log(`  console.${d.params.type}: ${d.params.args.map((a) => a.value ?? a.description ?? JSON.stringify(a.preview ?? a)).join(' ').slice(0, 800)}`);
   if (d.method === 'Runtime.exceptionThrown') errors.push(d.params.exceptionDetails.exception?.description ?? d.params.exceptionDetails.text);
 };
 const cdp = (method, params = {}) => new Promise((r) => { const id = ++seq; pending.set(id, r); ws.send(JSON.stringify({ id, method, params })); });
@@ -73,6 +74,8 @@ const printChat = async () => {
 const idle = `document.getElementById('aiStop').hidden && !document.querySelector('#chat .msg.assistant:last-child')?.textContent.endsWith('…')`;
 
 await cdp('Runtime.enable');
+await cdp('Network.enable');
+await cdp('Network.setCacheDisabled', { cacheDisabled: true }); // fresh page code; the model stays in Cache Storage
 await cdp('Emulation.setDeviceMetricsOverride', { width: 1500, height: 1100, deviceScaleFactor: 1, mobile: false });
 await cdp('Page.navigate', { url: page });
 await until(`document.getElementById('log')?.textContent.includes('lab engine ready')`, 20000, 'the lab engine');

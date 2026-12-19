@@ -991,7 +991,8 @@ $('aiLoad').onclick = async () => {
     $('aiLoad').textContent = 'Reload';
     if (!assistant.history.length) chatMessage({ role: 'assistant', text: 'Ready. Ask me about the bus, an ID or a signal, or say what you want to find (for example: "find the steering angle").' });
   } catch (e) {
-    $('aiStatus').textContent = `could not load: ${e.message}`;
+    $('aiStatus').textContent = `could not load: ${e?.message ?? (typeof e === 'object' ? JSON.stringify(e) : String(e))}`;
+    console.error('assistant load', e);
   } finally {
     $('aiLoad').disabled = false;
   }

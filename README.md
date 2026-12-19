@@ -33,7 +33,7 @@ work on the same bus.
 ```bash
 scripts/build_wasm.sh        # the engine -> web/pkg (needs the rustup toolchain with wasm32-unknown-unknown + wasm-pack)
 scripts/fetch_vendor.sh      # WebLLM -> web/vendor
-cd web && python3 -m http.server 8000 --bind 127.0.0.1   # then open http://127.0.0.1:8000/lab.html in Chrome / Edge
+scripts/serve.py             # web/ on :8000, no-cache; then open http://127.0.0.1:8000/lab.html in Chrome / Edge
 ```
 
 WebUSB and WebGPU need a Chromium browser on `localhost` (or https). The assistant needs WebGPU and, for the

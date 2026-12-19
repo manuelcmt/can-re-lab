@@ -12,7 +12,7 @@ const page = arg('--page', 'http://127.0.0.1:8000/test/live-rank-gpu.html');
 const port = 9300 + Math.floor(Math.random() * 500);
 const prof = mkdtempSync(join(tmpdir(), 'gpucheck-'));
 const proc = spawn(arg('--browser', 'microsoft-edge'), ['--headless=new', `--user-data-dir=${prof}`, `--remote-debugging-port=${port}`,
-  '--enable-unsafe-webgpu', '--no-first-run', 'about:blank'], { stdio: 'ignore' });
+  '--enable-unsafe-webgpu', '--enable-features=Vulkan', '--use-angle=vulkan', '--no-first-run', 'about:blank'], { stdio: 'ignore' });
 const cleanup = () => { proc.kill(); try { rmSync(prof, { recursive: true, force: true }); } catch { /* */ } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
