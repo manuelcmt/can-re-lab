@@ -28,20 +28,125 @@ work on the same bus.
 | `web/car-sim.html`, `web/sim-vehicle.js` | Bench car simulator (second adapter) and the in-page simulated car. |
 | `web/gsusb-web/` | **Not committed.** The gsusb-web WebUSB driver (`sdk/web` of gs_usb_user, GPL-2.0-only; this repo only uses its public API). |
 
-## Run the lab
+## Quick start
+
+Requirements:
+- **Rust via rustup**, with the wasm target, plus wasm-pack. Install them with
+  `rustup target add wasm32-unknown-unknown` and `cargo install wasm-pack`.
+- **Node.js** with npm, used only to fetch WebLLM.
+- **Python 3**, used only for the dev server.
+- **A Chromium browser** (Chrome or Edge) for WebUSB and WebGPU.
 
 ```bash
-scripts/build_wasm.sh        # the engine -> web/pkg (needs the rustup toolchain with wasm32-unknown-unknown + wasm-pack)
+git clone https://github.com/manuelcmt/can-re-lab && cd can-re-lab
+scripts/build_wasm.sh        # the engine -> web/pkg
 scripts/fetch_vendor.sh      # WebLLM -> web/vendor
-scripts/serve.py             # web/ on :8000, no-cache; then open http://127.0.0.1:8000/lab.html in Chrome / Edge
+cp -r /path/to/gs_usb_user/sdk/web web/gsusb-web   # the WebUSB driver + adapter simulator (see below)
+scripts/serve.py             # web/ on http://127.0.0.1:8000 with no-cache headers
 ```
 
-WebUSB and WebGPU need a Chromium browser on `localhost` (or https). The assistant needs WebGPU and, for the
-default model, about 3.5 GB of GPU memory; the first load downloads the model.
+Open http://127.0.0.1:8000/lab.html. WebUSB and WebGPU only work on `localhost` or over https.
 
-Tests: `node scripts/lab_e2e.mjs [--shots dir]` (the whole flow in headless Edge, no server);
-`node scripts/assistant_e2e.mjs --cache <browser-profile-dir> [--model ...]` (the embedded assistant on the GPU);
-`cargo test --lib --tests`; `node --test web/test/live-rank.test.mjs`.
+**The WebUSB driver is not in this repository.** `web/gsusb-web/` is the `sdk/web` folder of gs_usb_user, under
+GPL-2.0-only, and that project is not published yet. The page imports it at start-up for both the real adapter and
+the simulator, so the lab does not load without it.
+
+`scripts/serve.py` sends `Cache-Control: no-cache`, so the browser always picks up a rebuilt engine or edited
+modules. With another static server, press Ctrl+Shift+R after an update.
+
+## Using the lab
+
+1. **Vehicle profile.** Choose **New…** in the profile bar. A profile can start empty, as a copy of another profile,
+   from a `.dbc` file (for example `bench.dbc`) or from an exported profile (`.canlab.json`).
+   - **Details** edits the vehicle details or deletes the profile.
+   - **Export .dbc** and **Export profile** download the profile.
+2. **Adapter.** **Connect** opens a candleLight / gs_usb adapter through WebUSB; **Simulate** runs a simulated car
+   instead. Set the bit rate and listen-only mode under *Settings* first.
+3. **Traffic.** The ID table shows every ID's rate, DLC, payload and changing bits. Select an ID to see its 8×8 bit
+   heatmap, with bits classed as counter/checksum, continuous, event or static, and the decoded profile signals laid
+   over it.
+4. **Find a signal…** This starts the wizard: pick the control (steering, accelerator or brake) and a signal name, then
+   follow the virtual wheel or pedal on the real control. Hold each position until the next one shows, or press
+   Space once you are there.
+   - The live ranking shows the best-matching fields while you move.
+   - Afterwards the engine runs correlate, then bitsearch, then propose_scales, and shows scale cards.
+   - **Use this** registers the signal in the profile. The engine then verifies it against the run's landmarks
+     (PASS or UNCONFIRMED) and stores its provenance: recording, method, verification result and seen range.
+5. **Signals.** This view lists the identified signals with live values, verification and provenance. **Gauge** pins
+   a signal and **Remove** deletes it from the profile.
+6. **Gauges.** Saved per vehicle. The styles are dial, bar, trend and number. The scale comes from the range seen
+   while finding the signal and while driving.
+7. **Recordings.** The list under *Settings* keeps every wizard run. You can export a run as `.canrec`, import one
+   or delete it. Analysing a recording again does not need the car.
+
+## The assistant
+
+The **Assistant** panel runs a language model on your own GPU: Qwen3 through
+[WebLLM](https://github.com/mlc-ai/web-llm) on WebGPU. Nothing is sent to a server. The only network traffic is the
+one-time download of the model weights from Hugging Face; the browser caches them.
+
+- **What it does.** It answers questions about the bus, an ID or a signal. It does this by calling the engine's tools
+  (bus overview, inspect an ID, survey, correlate, bitsearch, propose_scales, verify), so every number in its answers
+  comes from the engine. It can also start the wizard, show an ID and pin a gauge, and it comments on each wizard run.
+  Untick *comment on "Find a signal" runs* to turn the comments off.
+- **Models.**
+
+  | Model | Free GPU memory | Notes |
+  |---|---|---|
+  | Qwen3 4B | 3.5–4.5 GB | Default and recommended. |
+  | Qwen3 8B | 6–7 GB | Best explanations, slower. |
+  | Qwen3 1.7B | 2–2.7 GB | Usable, but gets details wrong more often. |
+  | Qwen3 0.6B | 1.5–2 GB | Guidance only. |
+
+  The first **Load** downloads about 2–5 GB. Later loads come from the browser cache. The page remembers the chosen
+  model and loads it automatically next time.
+- **Fitting the GPU.**
+  - The page uses the 16-bit build (`q4f16`) when the GPU offers `shader-f16`, and the 32-bit build (`q4f32`)
+    otherwise. The 32-bit build runs with a smaller context: 4096 tokens instead of 8192.
+  - When the GPU runs out of memory, the page steps down to the next smaller model and says so in the panel.
+  - Other GPU-heavy tabs (video, games, other models) use the same memory: close them to get the 4B model.
+  - The page refuses the CPU emulator (SwiftShader), which would take minutes per answer.
+- **Linux.** If `chrome://gpu` or `edge://gpu` does not show "WebGPU: Hardware accelerated", start the browser with
+  `--enable-features=Vulkan --use-angle=vulkan`. Without these flags it can fall back to SwiftShader.
+
+## Data
+
+Everything is stored in the browser's IndexedDB, in the database `can-lab`:
+- `profiles`: the DBC, vehicle details, signal provenance and gauges;
+- `recordings`: CANREC1 bytes;
+- `settings`: the active profile, among others.
+
+Clearing the site data deletes all of it, so export your profiles (`.canlab.json`) and important recordings
+(`.canrec`). Profiles kept by the optional server (`profiles/` and `recordings/` next to it) are separate. To bring
+the server's signals into the browser, create a new profile from its `.dbc`.
+
+## Browser engine tools
+
+`Lab::call(tool, json_args)` in `crates/can_captur_core/src/lab.rs` (`LabCore.call` in the worker) is the single
+interface that the page, the wizard and the assistant use:
+
+| Group | Tools |
+|---|---|
+| Live bus | `bus_summary`, `heatmap`, `values`, `mute`, `reset` |
+| Profile DBC | `load_dbc`, `export_dbc`, `layout`, `register_signal`, `remove_signal`, `rename_message` |
+| Recordings | `start_recording`, `stop_recording`, `add_reference`, `list_recordings`, `delete_recording`, `window_open`, `window_close` |
+| Analysis | `survey`, `correlate`, `bitsearch`, `fit`, `propose_scales`, `verify`, `check_dbc` |
+
+`tool_definitions()` returns the JSON schemas of the analysis tools that the assistant can see. They mirror the MCP
+tools below, which the optional server exposes with their original names.
+
+## Tests
+
+```bash
+node scripts/lab_e2e.mjs [--shots dir]       # the whole flow in headless Edge, no server: profile, wizard, verify, gauge, reload
+node scripts/assistant_e2e.mjs --cache <browser-profile-dir> [--model Qwen3-4B-q4f16_1-MLC] [--shots dir]   # the assistant on the real GPU
+node scripts/gpu_check.mjs                   # live-ranking shader vs CPU scorer, on the real GPU
+cargo test --lib --tests                     # engine + server unit and integration tests
+(cd web && node --test test/live-rank.test.mjs)
+```
+
+The browser tests drive headless Edge (`--browser` for another Chromium) and need `scripts/serve.py` running, plus `web/pkg`, `web/vendor` and `web/gsusb-web`. Use a separate
+`--cache` directory for `assistant_e2e.mjs` so the model is downloaded only once.
 
 ## The optional MCP server
 
@@ -61,7 +166,7 @@ Options: `--listen 127.0.0.1:8765`, `--bitrate 500000`, `--allow-origin https://
 
 An assistant embedded in the web UI can use Streamable HTTP instead: `POST http://127.0.0.1:8765/mcp` (JSON responses, no SSE).
 
-## Tools
+## MCP server tools
 
 | Tool | Purpose |
 |---|---|
@@ -97,15 +202,13 @@ The live heatmap covers the first 8 bytes of CAN-FD frames; recordings and the `
 
 Bits use DBC Intel numbering: `bit = byte * 8 + bit_in_byte` (LSB = 0). While a capture runs, connected bridges receive `{"type":"capture","phase":"baseline|action","state":"started|finished",...}` so the UI can show the prompt and a countdown.
 
-## Browser side
+## Mirroring the bus to the server
 
-```bash
-cp -r /path/to/gs_usb_user/sdk/web web/gsusb-web        # the WebUSB driver
-cargo run --release -p can_mcp_server
-python3 -m http.server 8000 --bind 127.0.0.1 -d web      # open http://localhost:8000/lab.html in Chrome/Edge
-```
+The lab does not need the server. To let an external assistant work on the same bus, start `can_mcp_server`, open
+*Settings → MCP server (optional)* in the lab and press **Mirror to server**. The page then streams frames and
+references over `/ws`.
 
-In your own app:
+The bridge in your own app:
 
 ```js
 import { GsUsbDevice } from './gsusb-web/gsusb.js';
@@ -202,6 +305,8 @@ Text messages from the page besides the hello: `reference` (slider/tag/event/ste
 
 The reference-based workflow (survey → correlate → bitsearch → fit → verify, check_dbc, the vehicle DBC lookup and the methodology notes) is ported from and adapted to this edge/browser architecture from CSS Electronics' [CAN bus reverse engineering skills](https://github.com/CSS-Electronics/can-bus-reverse-engineering-skills) (MIT License) and their article [CAN bus reverse engineering with AI](https://www.csselectronics.com/pages/can-bus-reverse-engineering-ai-llm-claude). Not ported: the dashboard-video OCR reference (heavy Python OCR models) and the PNG plots (the tools return data instead).
 
+The embedded assistant runs on [WebLLM](https://github.com/mlc-ai/web-llm) (Apache-2.0; fetched, not committed) with the [Qwen3](https://huggingface.co/Qwen) models (Apache-2.0; downloaded by the browser).
+
 ## Wasm build
 
 ```bash
@@ -212,10 +317,10 @@ Exposes `LabCore` (the lab: `push_batch`, `call(tool, json)`, `tool_definitions`
 `load_recording`; tools in `crates/can_captur_core/src/lab.rs`) and the older `CanCore`. The system Rust of some
 distributions has no `wasm32` standard library: the script uses the rustup toolchain in `~/.cargo/bin`.
 
-## Test
+## Server tests
 
 ```bash
-cargo test
+cargo test --lib --tests
 cargo run -p can_mcp_server -- --simulate & python3 scripts/e2e_sim.py
 cargo run -p can_mcp_server & python3 scripts/ws_bridge_test.py   # needs `pip install websockets`
 cargo run -p can_mcp_server & (cd web && npm test)                 # real driver + its simulator, Node 22+
